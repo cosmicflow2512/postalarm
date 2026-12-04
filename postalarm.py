@@ -953,7 +953,7 @@ class GbatempParser(HTMLParser):
             self.title_tag_depth = 1
         elif self.title_tag_depth:
             self.title_tag_depth += 1
-        if tag == 'h1' and not self.title:
+        if tag == 'h1' and not self.heading:
             self.title_depth = 1
         elif self.title_depth:
             self.title_depth += 1
