@@ -3,15 +3,18 @@
 Nur Python-Standardbibliothek. Eine Datenbank, eine Zustellwarteschlange, je Quelle ein Thread.
 """
 import datetime as dt
+import base64
 import fcntl
 import html
 from html.parser import HTMLParser
 import hashlib
+import hmac
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import signal
 import sqlite3
 import ssl
@@ -23,6 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 log = logging.getLogger('postalarm')
 STOP = threading.Event()
@@ -120,7 +124,52 @@ def secret(*names, required=True):
     return value
 
 
+def apply_webui_settings():
+    """Overlay non-secret WebUI values before the normal environment validation runs."""
+    data_dir = Path(os.getenv('DATA_DIR', os.getenv('STATE_DIR', '/data')))
+    path = data_dir / 'webui-config.json'
+    if not path.exists():
+        return
+    try:
+        settings = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        raise ConfigError('WebUI-Konfiguration ist nicht lesbar; webui-config.json prüfen') from None
+    if not isinstance(settings, dict):
+        raise ConfigError('WebUI-Konfiguration hat ein ungültiges Format')
+
+    def section(name):
+        value = settings.get(name, {})
+        if not isinstance(value, dict):
+            raise ConfigError(f'WebUI-Konfiguration: Bereich {name} ist ungültig')
+        return value
+
+    def text_list(value, field):
+        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+            raise ConfigError(f'WebUI-Konfiguration: {field} muss eine Liste von Textwerten sein')
+        return ','.join(value)
+
+    x = section('x')
+    discord = section('discord')
+    gbatemp = section('gbatemp')
+    os.environ['X_ACCOUNTS'] = text_list(x.get('accounts', []), 'X-Namen')
+    os.environ['ACCOUNTS'] = os.environ['X_ACCOUNTS']
+    os.environ['X_ENABLED'] = str(bool(x.get('enabled', False))).lower()
+    os.environ['X_MODE'] = str(x.get('mode', 'emergency'))
+    os.environ['X_NOTIFY'] = str(bool(x.get('notify', True))).lower()
+    os.environ['DISCORD_CHANNEL_IDS'] = text_list(discord.get('channels', []), 'Discord-Kanäle')
+    os.environ['DISCORD_USER_IDS'] = text_list(discord.get('users', []), 'Discord-Benutzer')
+    os.environ['DISCORD_GUILD_IDS'] = text_list(discord.get('guilds', []), 'Discord-Server')
+    os.environ['DISCORD_ENABLED'] = str(bool(discord.get('enabled', False))).lower()
+    os.environ['DISCORD_MODE'] = str(discord.get('mode', 'normal'))
+    os.environ['DISCORD_NOTIFY'] = str(bool(discord.get('notify', True))).lower()
+    os.environ['GBATEMP_THREAD_URLS'] = text_list(gbatemp.get('urls', []), 'GBAtemp-Threads')
+    os.environ['GBATEMP_ENABLED'] = str(bool(gbatemp.get('enabled', False))).lower()
+    os.environ['GBATEMP_MODE'] = str(gbatemp.get('mode', 'normal'))
+    os.environ['GBATEMP_NOTIFY'] = str(bool(gbatemp.get('notify', True))).lower()
+
+
 def load_config():
+    apply_webui_settings()
     cfg = {
         'pushover_token': secret('PUSHOVER_TOKEN', 'PUSHOVER_API_TOKEN'),
         'pushover_user': secret('PUSHOVER_USER', 'PUSHOVER_USER_KEY'),
@@ -136,7 +185,19 @@ def load_config():
         'retention_days': integer('SENT_RETENTION_DAYS', 30, 1, 3650),
         'data': Path(env('DATA_DIR', 'STATE_DIR', default='/data')),
         'test_on_start': boolean('TEST_ON_START'),
+        'notify': {
+            'x': boolean('X_NOTIFY', True),
+            'discord': boolean('DISCORD_NOTIFY', True),
+            'gbatemp': boolean('GBATEMP_NOTIFY', True),
+        },
+        'webui': {
+            'enabled': boolean('WEBUI_ENABLED'),
+            'password': secret('WEBUI_PASSWORD', required=False),
+            'port': 8080,
+        },
     }
+    if cfg['webui']['enabled'] and len(cfg['webui']['password']) < 12:
+        raise ConfigError('WEBUI_PASSWORD muss mindestens 12 Zeichen lang sein')
     if not cfg['pushover_user'].isalnum() or not cfg['pushover_token'].isalnum():
         raise ConfigError('PUSHOVER_TOKEN/PUSHOVER_USER dürfen nur Buchstaben und Ziffern enthalten')
 
@@ -152,6 +213,7 @@ def load_config():
     if accounts:
         cfg['x'] = {
             'accounts': list(dict.fromkeys(accounts)),
+            'notify': cfg['notify']['x'],
             'mode': choice(('X_MODE', 'MODE'), 'emergency', MODES),
             'interval': integer(('X_POLL_INTERVAL', 'POLL_INTERVAL'), 60, 30, 86400),
             'include_rts': boolean(('X_INCLUDE_RETWEETS', 'INCLUDE_RETWEETS')),
@@ -174,6 +236,7 @@ def load_config():
             'channels': channels,
             'users': ids('DISCORD_USER_IDS', True),
             'guilds': ids('DISCORD_GUILD_IDS'),
+            'notify': cfg['notify']['discord'],
             'mode': choice('DISCORD_MODE', 'normal', MODES),
             'interval': integer(('DISCORD_POLL_INTERVAL', 'POLL_INTERVAL_SECONDS'), 60, 30, 86400),
             'lookback': integer('INITIAL_LOOKBACK_SECONDS', 0, 0, 30 * 86400),
@@ -209,6 +272,7 @@ def load_config():
         drive_refresh_token = secret('GOOGLE_DRIVE_REFRESH_TOKEN')
         cfg['gbatemp'] = {
             'urls': thread_urls,
+            'notify': cfg['notify']['gbatemp'],
             'mode': choice('GBATEMP_MODE', 'normal', MODES),
             'interval': integer('GBATEMP_POLL_INTERVAL', 300, 60, 86400),
             'timeout': integer('GBATEMP_REQUEST_TIMEOUT', 30, 5, 300),
@@ -249,10 +313,239 @@ def load_config():
             'dir': Path(env('DISCORD_ARCHIVE_DIR', default='/archive')),
         }
 
-    deliberately_off = not cfg['x_enabled'] or not cfg['discord_enabled']
+    deliberately_off = not cfg['x_enabled'] or not cfg['discord_enabled'] or cfg['webui']['enabled']
     if not cfg['x'] and not cfg['discord'] and not cfg['archive'] and not cfg['gbatemp'] and not deliberately_off:
         raise ConfigError('Keine Quelle konfiguriert: X_ACCOUNTS, DISCORD_CHANNEL_IDS, DISCORD_ARCHIVE oder GBATEMP_THREAD_URLS setzen')
     return cfg
+
+
+# ================================================================ Weboberfläche
+
+WEBUI_PAGE = r'''<!doctype html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Postalarm</title><style>
+:root{font:15px/1.45 system-ui,-apple-system,sans-serif;color:#172033;background:#f3f6fa}*{box-sizing:border-box}
+body{margin:0}.wrap{max-width:980px;margin:28px auto;padding:0 16px}header{margin-bottom:20px}
+h1{margin:0 0 4px;font-size:28px}.sub,.hint{color:#5d687c}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}
+section{background:white;border:1px solid #dce3ed;border-radius:12px;padding:18px;box-shadow:0 2px 6px #1720330a}
+h2{font-size:19px;margin:0 0 14px}.checks{display:flex;flex-wrap:wrap;gap:14px;margin:0 0 14px}
+label{display:block;font-weight:650;margin:10px 0 5px}label.check{display:flex;align-items:center;gap:7px;margin:0;font-weight:550}
+input[type=checkbox]{width:17px;height:17px;accent-color:#245a95}textarea,select{width:100%;padding:10px;border:1px solid #c8d2df;border-radius:7px;background:#fff;font:inherit}
+textarea{min-height:84px;resize:vertical}select{height:42px}.hint{font-size:12px;margin:5px 0 0}
+.footer{display:flex;align-items:center;gap:14px;margin:16px 0}.save{border:0;border-radius:8px;padding:11px 20px;background:#245a95;color:white;font:inherit;font-weight:700;cursor:pointer}
+.save:hover{background:#1b4779}#status{font-weight:600}.note{margin-top:16px;padding:12px 14px;background:#eaf1f9;border-radius:8px;color:#42536d;font-size:13px}
+</style></head><body><main class="wrap"><header><h1>Postalarm</h1><div class="sub">Quellen, IDs und Pushover-Meldungen verwalten</div></header>
+<div class="grid">
+<section><h2>X / Twitter</h2><div class="checks"><label class="check"><input id="x-enabled" type="checkbox"> Überwachung aktiv</label><label class="check"><input id="x-notify" type="checkbox"> Pushover bei neuen Tweets</label></div>
+<label for="x-accounts">Benutzernamen</label><textarea id="x-accounts" placeholder="name1&#10;name2"></textarea><p class="hint">Mit oder ohne @, ein Name pro Zeile oder durch Komma getrennt.</p>
+<label for="x-mode">Alarmmodus</label><select id="x-mode"></select></section>
+<section><h2>Discord</h2><div class="checks"><label class="check"><input id="discord-enabled" type="checkbox"> Überwachung aktiv</label><label class="check"><input id="discord-notify" type="checkbox"> Pushover bei Treffern</label></div>
+<label for="discord-channels">Channel- und Thread-IDs</label><textarea id="discord-channels" placeholder="123456789012345678"></textarea>
+<label for="discord-users">Benutzer-IDs, deren Nachrichten zählen</label><textarea id="discord-users" placeholder="123456789012345678"></textarea>
+<label for="discord-guilds">Server-IDs (optional)</label><textarea id="discord-guilds" placeholder="leer = alle Server"></textarea><label for="discord-mode">Alarmmodus</label><select id="discord-mode"></select></section>
+<section><h2>GBAtemp</h2><div class="checks"><label class="check"><input id="gbatemp-enabled" type="checkbox"> Überwachung aktiv</label><label class="check"><input id="gbatemp-notify" type="checkbox"> Pushover bei neuen Beiträgen</label></div>
+<label for="gbatemp-urls">Thread-URLs</label><textarea id="gbatemp-urls" placeholder="https://gbatemp.net/threads/beispiel.123456/"></textarea><p class="hint">Nur öffentliche Threads. Der Erstabruf archiviert den Bestand ohne Alarm.</p>
+<label for="gbatemp-mode">Alarmmodus</label><select id="gbatemp-mode"></select></section>
+</div><div class="note">Discord-Token, X-Cookie, Google-OAuth und Pushover-Schlüssel bleiben in den maskierten Unraid-Feldern. Fehler- und Wiederherstellungsmeldungen bei Ausfällen bleiben aktiv; die Schalter hier betreffen neue Inhalte.</div>
+<div class="footer"><button class="save" id="save">Einstellungen speichern</button><span id="status" role="status"></span></div></main>
+<script>
+const csrf='__CSRF__';const modes=['normal','high','emergency','burst'];
+for(const id of ['x-mode','discord-mode','gbatemp-mode']){const el=document.getElementById(id);for(const mode of modes){const o=document.createElement('option');o.value=mode;o.textContent=mode;el.append(o)}}
+function split(id){return document.getElementById(id).value.split(/[\n,]+/).map(x=>x.trim()).filter(Boolean)}
+function join(id,values){document.getElementById(id).value=(values||[]).join('\n')}
+function set(id,value){document.getElementById(id).checked=!!value}
+async function load(){const r=await fetch('/api/config',{cache:'no-store'});if(!r.ok)throw Error('Konfiguration konnte nicht geladen werden');const c=await r.json();
+for(const s of ['x','discord','gbatemp']){set(s+'-enabled',c[s].enabled);set(s+'-notify',c[s].notify);document.getElementById(s+'-mode').value=c[s].mode}
+join('x-accounts',c.x.accounts);join('discord-channels',c.discord.channels);join('discord-users',c.discord.users);join('discord-guilds',c.discord.guilds);join('gbatemp-urls',c.gbatemp.urls)}
+document.getElementById('save').addEventListener('click',async()=>{const status=document.getElementById('status');status.textContent='Speichere …';
+const body={x:{enabled:document.getElementById('x-enabled').checked,notify:document.getElementById('x-notify').checked,mode:document.getElementById('x-mode').value,accounts:split('x-accounts')},
+discord:{enabled:document.getElementById('discord-enabled').checked,notify:document.getElementById('discord-notify').checked,mode:document.getElementById('discord-mode').value,channels:split('discord-channels'),users:split('discord-users'),guilds:split('discord-guilds')},
+gbatemp:{enabled:document.getElementById('gbatemp-enabled').checked,notify:document.getElementById('gbatemp-notify').checked,mode:document.getElementById('gbatemp-mode').value,urls:split('gbatemp-urls')}};
+try{const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json','X-Postalarm-CSRF':csrf},body:JSON.stringify(body)});const result=await r.json();if(!r.ok)throw Error(result.error||'Speichern fehlgeschlagen');status.textContent='Gespeichert. Postalarm startet mit den neuen Werten neu.'}catch(e){status.textContent=e.message}});
+load().catch(e=>document.getElementById('status').textContent=e.message);
+</script></body></html>'''
+
+
+def _webui_list(value, field):
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise ConfigError(f'{field}: bitte Werte als Liste eintragen')
+    return list(dict.fromkeys(item.strip() for item in value if item.strip()))
+
+
+def validate_webui_settings(value):
+    if not isinstance(value, dict):
+        raise ConfigError('Ungültige Konfiguration')
+    result = {}
+    for name in ('x', 'discord', 'gbatemp'):
+        section = value.get(name)
+        if not isinstance(section, dict):
+            raise ConfigError(f'{name}: Bereich fehlt')
+        if not isinstance(section.get('enabled'), bool) or not isinstance(section.get('notify'), bool):
+            raise ConfigError(f'{name}: Überwachung und Pushover müssen an oder aus sein')
+        mode = section.get('mode')
+        if mode not in MODES:
+            raise ConfigError(f'{name}: ungültiger Alarmmodus')
+        result[name] = {'enabled': section['enabled'], 'notify': section['notify'], 'mode': mode}
+
+    accounts = [name.lstrip('@') for name in _webui_list(value['x'].get('accounts'), 'X-Namen')]
+    if len(accounts) > 200 or any(not X_ACCOUNT_RE.fullmatch(name) for name in accounts):
+        raise ConfigError('X-Namen: A–Z, 0–9 und _; maximal 200 Namen')
+    if result['x']['enabled'] and not accounts:
+        raise ConfigError('X-Überwachung ist aktiv, aber es ist kein Benutzername eingetragen')
+    result['x']['accounts'] = list(dict.fromkeys(accounts))
+
+    discord = value['discord']
+    for field in ('channels', 'users', 'guilds'):
+        items = _webui_list(discord.get(field), f'Discord-{field}')
+        if len(items) > 500 or any(not (item.isascii() and item.isdigit()) or len(item) > 20 for item in items):
+            raise ConfigError(f'Discord-{field}: nur numerische IDs bis 20 Stellen, maximal 500')
+        result['discord'][field] = items
+    if result['discord']['enabled'] and not result['discord']['channels']:
+        raise ConfigError('Discord-Überwachung ist aktiv, aber es ist keine Channel-ID eingetragen')
+    if result['discord']['enabled'] and not result['discord']['users']:
+        raise ConfigError('Discord-Überwachung braucht mindestens eine Benutzer-ID')
+
+    urls = []
+    for url in _webui_list(value['gbatemp'].get('urls'), 'GBAtemp-Threads'):
+        canonical = canonical_gbatemp_thread(url)
+        if not canonical:
+            raise ConfigError('GBAtemp: nur HTTPS-Thread-URLs von gbatemp.net')
+        urls.append(canonical)
+    if len(urls) > 100:
+        raise ConfigError('GBAtemp: maximal 100 Threads')
+    if result['gbatemp']['enabled'] and not urls:
+        raise ConfigError('GBAtemp-Überwachung ist aktiv, aber es ist keine Thread-URL eingetragen')
+    result['gbatemp']['urls'] = list(dict.fromkeys(urls))
+    return result
+
+
+def webui_config_data(cfg):
+    def values_from_env(name):
+        return [v.strip() for v in re.split(r'[\s,]+', env(name)) if v.strip()]
+
+    x = cfg['x']
+    discord = cfg['discord']
+    gbatemp = cfg['gbatemp']
+    accounts = x['accounts'] if x else list(dict.fromkeys(
+        [a.lstrip('@') for a in values_from_env('X_ACCOUNTS') + values_from_env('ACCOUNTS')]))
+    channels = sorted(discord['channels']) if discord else values_from_env('DISCORD_CHANNEL_IDS')
+    users = sorted(discord['users']) if discord else values_from_env('DISCORD_USER_IDS')
+    guilds = sorted(discord['guilds']) if discord else values_from_env('DISCORD_GUILD_IDS')
+    urls = gbatemp['urls'] if gbatemp else values_from_env('GBATEMP_THREAD_URLS')
+    return {
+        'x': {'enabled': cfg['x_enabled'] and bool(accounts), 'notify': cfg['notify']['x'],
+              'mode': x['mode'] if x else choice(('X_MODE', 'MODE'), 'emergency', MODES),
+              'accounts': accounts},
+        'discord': {'enabled': cfg['discord_enabled'] and bool(channels), 'notify': cfg['notify']['discord'],
+                    'mode': discord['mode'] if discord else choice('DISCORD_MODE', 'normal', MODES),
+                    'channels': channels, 'users': users, 'guilds': guilds},
+        'gbatemp': {'enabled': bool(gbatemp), 'notify': cfg['notify']['gbatemp'],
+                    'mode': gbatemp['mode'] if gbatemp else choice('GBATEMP_MODE', 'normal', MODES),
+                    'urls': urls},
+    }
+
+
+def store_webui_settings(path, settings):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix('.tmp')
+    with open(temp, 'w', encoding='utf-8') as output:
+        os.chmod(temp, 0o600)
+        json.dump(settings, output, ensure_ascii=False, indent=2)
+        output.write('\n')
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temp, path)
+
+
+def start_webui(cfg):
+    if not cfg['webui']['enabled']:
+        return None
+    data = webui_config_data(cfg)
+    csrf_token = secrets.token_urlsafe(32)
+    password = cfg['webui']['password']
+
+    class Handler(BaseHTTPRequestHandler):
+        def _auth(self):
+            value = self.headers.get('Authorization', '')
+            try:
+                scheme, encoded = value.split(' ', 1)
+                credentials = base64.b64decode(encoded, validate=True).decode('utf-8')
+                _, supplied = credentials.split(':', 1)
+            except (ValueError, UnicodeDecodeError):
+                supplied = ''
+                scheme = ''
+            if scheme.lower() == 'basic' and hmac.compare_digest(supplied, password):
+                return True
+            self.send_response(401)
+            self.send_header('WWW-Authenticate', 'Basic realm="Postalarm", charset="UTF-8"')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return False
+
+        def _send(self, status, content_type, body):
+            encoded = body.encode('utf-8') if isinstance(body, str) else body
+            self.send_response(status)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(encoded)))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Referrer-Policy', 'no-referrer')
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def _json(self, status, value):
+            self._send(status, 'application/json; charset=utf-8', json.dumps(value, ensure_ascii=False))
+
+        def do_GET(self):
+            if not self._auth():
+                return
+            route = urllib.parse.urlsplit(self.path).path
+            if route == '/':
+                self._send(200, 'text/html; charset=utf-8', WEBUI_PAGE.replace('__CSRF__', csrf_token))
+            elif route == '/api/config':
+                self._json(200, data)
+            else:
+                self._json(404, {'error': 'Nicht gefunden'})
+
+        def do_POST(self):
+            if not self._auth():
+                return
+            route = urllib.parse.urlsplit(self.path).path
+            if route != '/api/config':
+                self._json(404, {'error': 'Nicht gefunden'})
+                return
+            origin = self.headers.get('Origin')
+            if origin and urllib.parse.urlsplit(origin).netloc != self.headers.get('Host'):
+                self._json(403, {'error': 'Anfrage muss von dieser Weboberfläche kommen'})
+                return
+            if not hmac.compare_digest(self.headers.get('X-Postalarm-CSRF', ''), csrf_token):
+                self._json(403, {'error': 'Ungültiger Sitzungsschutz; Seite neu laden'})
+                return
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if length < 1 or length > 65536:
+                    raise ConfigError('Ungültige Anfragegröße')
+                payload = json.loads(self.rfile.read(length))
+                settings = validate_webui_settings(payload)
+                store_webui_settings(cfg['data'] / 'webui-config.json', settings)
+            except (ValueError, ConfigError, OSError) as exc:
+                self._json(400, {'error': str(exc) or 'Ungültige Anfrage'})
+                return
+            self._json(202, {'ok': True, 'restart': True})
+            threading.Timer(1.0, lambda: os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])).start()
+
+        def log_message(self, fmt, *args):
+            log.info('WebUI %s - %s', self.address_string(), fmt % args)
+
+    try:
+        server = ThreadingHTTPServer(('0.0.0.0', cfg['webui']['port']), Handler)
+    except OSError as exc:
+        raise ConfigError(f'WebUI-Port {cfg["webui"]["port"]} kann nicht geöffnet werden ({type(exc).__name__})') from None
+    thread = threading.Thread(target=server.serve_forever, name='webui', daemon=True)
+    thread.start()
+    log.info('WebUI läuft auf Port %d; Passwortschutz ist aktiv', cfg['webui']['port'])
+    return server
 
 
 # ================================================================ Hilfsfunktionen
@@ -511,7 +804,7 @@ def item_id(item):
     return str(item.get('id') or item.get('url'))
 
 
-def ingest_x(db, account, items):
+def ingest_x(db, account, items, send_alerts=True):
     """Neue Tweets einreihen. Erstlauf je Account markiert nur als gesehen."""
     now = int(time.time())
     first = not kv_get(db, f'x_init:{account}')
@@ -522,7 +815,7 @@ def ingest_x(db, account, items):
         for item in reversed(new):  # Feeds sind neueste zuerst -> älteste zuerst alarmieren
             tid = item_id(item)
             db.execute('INSERT OR IGNORE INTO x_seen VALUES (?,?,?)', (account, tid, now))
-            if first:
+            if first or not send_alerts:
                 continue
             payload = {'source': 'x', 'title': f'@{account} hat getwittert',
                        'message': clean(item.get('content_html') or item.get('content_text') or item.get('title')),
@@ -567,7 +860,7 @@ def poll_x(db, cfg, tracker):
             break
         key = f'X @{account}'
         try:
-            count = ingest_x(db, account, fetch_x(cfg['x'], account))
+            count = ingest_x(db, account, fetch_x(cfg['x'], account), cfg['x']['notify'])
             tracker.ok(key)
             log.log(logging.INFO if count else logging.DEBUG, '@%s: %d neue Tweets', account, count)
         except Exception as exc:
@@ -631,7 +924,7 @@ def export(channel, after, workdir, timeout=300, before=None):
     return doc
 
 
-def ingest_discord(db, doc, users, channels, guilds):
+def ingest_discord(db, doc, users, channels, guilds, send_alerts=True):
     channel = str(doc['channel']['id'])
     guild = str(doc['guild']['id'])
     if (channels and channel not in channels) or (guilds and guild not in guilds):
@@ -642,6 +935,8 @@ def ingest_discord(db, doc, users, channels, guilds):
             mid = str(message['id'])
             author = message.get('author') or {}
             if str(author.get('id')) not in users or known(db, f'discord:{mid}'):
+                continue
+            if not send_alerts:
                 continue
             name = author.get('nickname') or author.get('name') or author.get('id')
             payload = {'source': 'discord',
@@ -768,7 +1063,7 @@ def poll_window(db, cfg, channel, after, before):
     # exportiert. Alarme laufen trotzdem (Duplikatschutz), der Mitschnitt holt nach.
     live_ok = live_append(db, cfg, doc) if d['live'] else True
     with db:
-        count = ingest_discord(db, doc, d['users'], d['channels'], d['guilds'])
+        count = ingest_discord(db, doc, d['users'], d['channels'], d['guilds'], d['notify'])
         # Cursor nur auf empfangene Nachricht setzen, nie auf Uhrzeit: keine Lücken bei Verzögerung.
         new_after = None
         if messages and live_ok:
@@ -1229,7 +1524,7 @@ def poll_gbatemp(db, cfg, tracker):
                 message = post['text'] or 'Neuer Beitrag ohne Text.'
                 if post.get('links'):
                     message += '\n' + '\n'.join(post['links'][:3])
-                if not known(db, item_id):
+                if g['notify'] and not known(db, item_id):
                     enqueue(db, item_id, 'gbatemp', {
                         'source': 'gbatemp', 'title': f"GBAtemp: {thread['title']}",
                         'message': message, 'url': post['url'], 'url_title': 'Beitrag öffnen',
@@ -1369,6 +1664,7 @@ def main():
             for channel in cfg['discord']['channels']:
                 db.execute('INSERT OR IGNORE INTO cursors VALUES (?,?)', (channel, initial))
     db.close()
+    start_webui(cfg)
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: STOP.set())
 
