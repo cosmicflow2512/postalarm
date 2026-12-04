@@ -67,7 +67,7 @@ start_rsshub() {
   cd "$RSSHUB_DIR" || return 1
   # RSSHub bekommt weder Pushover- noch Discord-Zugangsdaten.
   setsid env -u DISCORD_TOKEN -u PUSHOVER_TOKEN -u PUSHOVER_USER \
-    -u PUSHOVER_API_TOKEN -u PUSHOVER_USER_KEY npm run start &
+    -u PUSHOVER_API_TOKEN -u PUSHOVER_USER_KEY -u WEBUI_PASSWORD -u GOOGLE_DRIVE_CLIENT_ID -u GOOGLE_DRIVE_CLIENT_SECRET -u GOOGLE_DRIVE_REFRESH_TOKEN npm run start &
   RSSHUB_PID=$!
   echo "[start] warte auf RSSHub ..."
   i=0
