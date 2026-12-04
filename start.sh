@@ -41,7 +41,9 @@ RSSHUB_DIR="${RSSHUB_DIR:-/app}"
 
 # X aus oder keine X-Accounts: kein RSSHub nötig.
 case "$(printf %s "${X_ENABLED:-true}" | tr 'A-Z' 'a-z')" in 0|false|no|off) X_OFF=1 ;; *) X_OFF= ;; esac
-if [ -n "$X_OFF" ] || [ -z "${X_ACCOUNTS:-}${ACCOUNTS:-}" ]; then
+case "$(printf %s "${WEBUI_ENABLED:-false}" | tr 'A-Z' 'a-z')" in 1|true|yes|on) WEBUI_ON=1 ;; *) WEBUI_ON= ;; esac
+if { [ -n "$X_OFF" ] || [ -z "${X_ACCOUNTS:-}${ACCOUNTS:-}" ]; } \
+  && [ -z "$WEBUI_ON" ] && [ ! -f "$DATA_DIR/webui-config.json" ]; then
   echo "[start] X deaktiviert oder keine X-Accounts gesetzt, RSSHub bleibt aus"
   unset TWITTER_AUTH_TOKEN
   exec $APP
