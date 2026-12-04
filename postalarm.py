@@ -5,6 +5,8 @@ Nur Python-Standardbibliothek. Eine Datenbank, eine Zustellwarteschlange, je Que
 import datetime as dt
 import fcntl
 import html
+from html.parser import HTMLParser
+import hashlib
 import json
 import logging
 import os
@@ -189,6 +191,35 @@ def load_config():
     elif boolean('DISCORD_LIVE') and cfg['discord_enabled']:
         raise ConfigError('DISCORD_LIVE braucht DISCORD_CHANNEL_IDS (schreibt die Überwachungsexporte mit)')
 
+    cfg['gbatemp'] = None
+    if boolean('GBATEMP_ENABLED'):
+        thread_urls = []
+        for value in re.split(r'[\s,]+', env('GBATEMP_THREAD_URLS')):
+            if not value:
+                continue
+            canonical = canonical_gbatemp_thread(value)
+            if not canonical:
+                raise ConfigError('GBATEMP_THREAD_URLS: nur HTTPS-Threads von gbatemp.net, kommasepariert')
+            thread_urls.append(canonical)
+        thread_urls = list(dict.fromkeys(thread_urls))
+        if not thread_urls:
+            raise ConfigError('GBATEMP_ENABLED=true braucht mindestens eine URL in GBATEMP_THREAD_URLS')
+        drive_client_id = secret('GOOGLE_DRIVE_CLIENT_ID')
+        drive_client_secret = secret('GOOGLE_DRIVE_CLIENT_SECRET')
+        drive_refresh_token = secret('GOOGLE_DRIVE_REFRESH_TOKEN')
+        cfg['gbatemp'] = {
+            'urls': thread_urls,
+            'mode': choice('GBATEMP_MODE', 'normal', MODES),
+            'interval': integer('GBATEMP_POLL_INTERVAL', 300, 60, 86400),
+            'timeout': integer('GBATEMP_REQUEST_TIMEOUT', 30, 5, 300),
+            'drive_client_id': drive_client_id,
+            'drive_client_secret': drive_client_secret,
+            'drive_refresh_token': drive_refresh_token,
+            'drive_folder_id': None,
+            'drive_token': None,
+            'drive_token_expiry': 0,
+        }
+
     cfg['archive'] = None
     if boolean('DISCORD_ARCHIVE') and cfg['discord_enabled']:
         archive_channels = ids('DISCORD_ARCHIVE_CHANNEL_IDS') or channels
@@ -219,8 +250,8 @@ def load_config():
         }
 
     deliberately_off = not cfg['x_enabled'] or not cfg['discord_enabled']
-    if not cfg['x'] and not cfg['discord'] and not cfg['archive'] and not deliberately_off:
-        raise ConfigError('Keine Quelle konfiguriert: X_ACCOUNTS, DISCORD_CHANNEL_IDS oder DISCORD_ARCHIVE setzen')
+    if not cfg['x'] and not cfg['discord'] and not cfg['archive'] and not cfg['gbatemp'] and not deliberately_off:
+        raise ConfigError('Keine Quelle konfiguriert: X_ACCOUNTS, DISCORD_CHANNEL_IDS, DISCORD_ARCHIVE oder GBATEMP_THREAD_URLS setzen')
     return cfg
 
 
@@ -263,6 +294,8 @@ def database(path):
         CREATE TABLE IF NOT EXISTS x_seen (account TEXT NOT NULL, id TEXT NOT NULL, ts INTEGER NOT NULL,
             PRIMARY KEY (account, id));
         CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS gbatemp_threads (url TEXT PRIMARY KEY, last_post_id TEXT NOT NULL,
+            file_id TEXT NOT NULL, title TEXT NOT NULL);
     ''')
     db.commit()
     return db
@@ -875,6 +908,350 @@ def poll_archive(db, cfg, tracker):
     return ok
 
 
+# ================================================================ GBAtemp-Threads -> Google Drive
+
+def canonical_gbatemp_thread(url):
+    """Normalize a GBAtemp thread URL and reject every other host/path."""
+    try:
+        parsed = urllib.parse.urlsplit(str(url).strip())
+    except ValueError:
+        return None
+    if parsed.scheme != 'https' or (parsed.hostname or '').lower() not in ('gbatemp.net', 'www.gbatemp.net'):
+        return None
+    match = re.match(r'^(/threads/[^/]+?\.\d+)(?:/|$)', parsed.path)
+    return f'https://gbatemp.net{match.group(1)}/' if match else None
+
+
+class GbatempParser(HTMLParser):
+    """Extract XenForo post bodies from one GBAtemp thread page."""
+    BLOCKS = {'address', 'blockquote', 'div', 'li', 'ol', 'p', 'pre', 'section', 'ul'}
+    VOID = {'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.title = ''
+        self.heading = ''
+        self.next_url = ''
+        self.canonical = ''
+        self.posts = []
+        self.post = None
+        self.body_depth = 0
+        self.author_depth = 0
+        self.title_depth = 0
+        self.title_tag_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = set((attrs.get('class') or '').split())
+        if tag == 'link':
+            rel = set((attrs.get('rel') or '').lower().split())
+            if 'next' in rel:
+                self.next_url = attrs.get('href') or ''
+            elif 'canonical' in rel:
+                self.canonical = attrs.get('href') or ''
+        if tag == 'title':
+            self.title_tag_depth = 1
+        elif self.title_tag_depth:
+            self.title_tag_depth += 1
+        if tag == 'h1' and not self.title:
+            self.title_depth = 1
+        elif self.title_depth:
+            self.title_depth += 1
+        if tag == 'article' and 'message--post' in classes:
+            self.post = {'id': '', 'author': attrs.get('data-author') or '', 'date': '', 'text_parts': [], 'links': []}
+            raw_id = attrs.get('id') or attrs.get('data-content') or ''
+            match = re.search(r'post-(\d+)', raw_id)
+            if match:
+                self.post['id'] = match.group(1)
+        if not self.post:
+            return
+        if tag == 'time' and attrs.get('datetime') and not self.post['date']:
+            self.post['date'] = attrs['datetime']
+        if 'message-name' in classes and self.author_depth == 0 and not self.post['author']:
+            self.author_depth = 1
+        elif self.author_depth:
+            self.author_depth += 1
+        if 'bbWrapper' in classes and self.body_depth == 0:
+            self.body_depth = 1
+            return
+        if self.body_depth:
+            if tag in self.BLOCKS or tag == 'br':
+                self.post['text_parts'].append('\n')
+            if tag == 'img' and attrs.get('alt'):
+                self.post['text_parts'].append(f"[Bild: {attrs['alt']}]")
+            if tag == 'a' and attrs.get('href'):
+                href = urllib.parse.urljoin('https://gbatemp.net/', attrs['href'])
+                if href.startswith('https://'):
+                    self.post['links'].append(href)
+            if tag not in self.VOID:
+                self.body_depth += 1
+
+    def handle_endtag(self, tag):
+        if self.title_tag_depth:
+            self.title_tag_depth -= 1
+        if self.title_depth:
+            self.title_depth -= 1
+        if not self.post:
+            return
+        if self.body_depth:
+            if tag in self.BLOCKS:
+                self.post['text_parts'].append('\n')
+            if tag not in self.VOID:
+                self.body_depth -= 1
+        elif self.author_depth:
+            self.author_depth -= 1
+        if tag == 'article' and self.body_depth == 0:
+            raw = ''.join(self.post.pop('text_parts'))
+            self.post['text'] = re.sub(r'\n[ \t]+', '\n', re.sub(r'\n{3,}', '\n\n', raw)).strip()
+            self.post['links'] = list(dict.fromkeys(self.post['links']))
+            if self.post['text'] or self.post['id']:
+                self.posts.append(self.post)
+            self.post = None
+
+    def handle_data(self, data):
+        if self.title_tag_depth:
+            self.title = (self.title + data).strip()
+        if self.title_depth:
+            self.heading = (self.heading + ' ' + data).strip()
+        if self.post:
+            if self.body_depth:
+                self.post['text_parts'].append(data)
+            elif self.author_depth:
+                self.post['author'] = (self.post['author'] + ' ' + data).strip()
+
+
+def fetch_gbatemp_thread(cfg, url):
+    """Fetch every public page of one XenForo thread, with a pause between pages."""
+    thread_url = canonical_gbatemp_thread(url)
+    if not thread_url:
+        raise RuntimeError('Ungültige GBAtemp-Thread-URL')
+    current = thread_url
+    visited = set()
+    posts = {}
+    title = ''
+    complete = False
+    for _ in range(500):
+        if STOP.is_set():
+            break
+        if current in visited:
+            break
+        visited.add(current)
+        request = urllib.request.Request(current, headers={
+            'User-Agent': 'Mozilla/5.0 (compatible; postalarm/1.0; +https://github.com/cosmicflow2512/postalarm)',
+            'Accept': 'text/html,application/xhtml+xml',
+        })
+        try:
+            with urllib.request.urlopen(request, timeout=cfg['timeout']) as response:
+                final_url = response.geturl()
+                if not canonical_gbatemp_thread(final_url):
+                    raise RuntimeError('GBAtemp leitete auf eine ungültige Seite weiter')
+                body = response.read(10 * 1024 * 1024 + 1)
+        except urllib.error.HTTPError as err:
+            raise RuntimeError(f'GBAtemp HTTP {err.code}') from None
+        except urllib.error.URLError as err:
+            raise RuntimeError(f'GBAtemp nicht erreichbar ({type(err.reason).__name__})') from None
+        if len(body) > 10 * 1024 * 1024:
+            raise RuntimeError('GBAtemp-Seite ist größer als 10 MB')
+        parser = GbatempParser()
+        parser.feed(body.decode('utf-8', 'replace'))
+        if not title:
+            title = parser.heading or parser.title.split('| GBAtemp')[0].strip() or 'GBAtemp Thread'
+        for post in parser.posts:
+            if post['id']:
+                post['url'] = f'{thread_url}#post-{post["id"]}'
+                posts[post['id']] = post
+        more = urllib.parse.urljoin(current, parser.next_url) if parser.next_url else ''
+        if not more:
+            complete = True
+            break
+        parsed_more = urllib.parse.urlsplit(more)
+        if not canonical_gbatemp_thread(more) or parsed_more.hostname not in ('gbatemp.net', 'www.gbatemp.net'):
+            raise RuntimeError('GBAtemp lieferte einen ungültigen Link zur nächsten Threadseite')
+        current = more
+        STOP.wait(1)
+    if not complete:
+        raise RuntimeError('Thread ist unvollständig (mehr als 500 Seiten oder Abruf abgebrochen)')
+    if not posts:
+        raise RuntimeError('Keine lesbaren Beiträge gefunden; Thread eventuell nicht öffentlich')
+    ordered = sorted(posts.values(), key=lambda post: int(post['id']))
+    return {'url': thread_url, 'title': title, 'posts': ordered}
+
+
+def gbatemp_file_name(thread):
+    stem = safe_name(thread['title'])
+    fingerprint = hashlib.sha256(thread['url'].encode()).hexdigest()[:10]
+    return f'{stem[:80]}-{fingerprint}.txt'
+
+
+def render_gbatemp_thread(thread):
+    blocks = [thread['title'], '=' * min(len(thread['title']), 80), f"Thread: {thread['url']}",
+              f"Beiträge: {len(thread['posts'])}", '']
+    for post in thread['posts']:
+        header = f"{post.get('author') or 'Unbekannt'} | {post.get('date') or ''} | Beitrag #{post['id']}"
+        blocks.extend((header, post.get('text') or '[Kein Text]'))
+        if post.get('links'):
+            blocks.append('Links:')
+            blocks.extend(f'  {link}' for link in post['links'])
+        blocks.extend(('', '-' * 72, ''))
+    return '\n'.join(blocks).rstrip() + '\n'
+
+
+def gdrive_access_token(cfg):
+    g = cfg['gbatemp']
+    if g['drive_token'] and time.time() < g['drive_token_expiry']:
+        return g['drive_token']
+    data = urllib.parse.urlencode({
+        'client_id': g['drive_client_id'], 'client_secret': g['drive_client_secret'],
+        'refresh_token': g['drive_refresh_token'], 'grant_type': 'refresh_token',
+    }).encode()
+    request = urllib.request.Request('https://oauth2.googleapis.com/token', data=data,
+                                     headers={'User-Agent': 'postalarm', 'Content-Type': 'application/x-www-form-urlencoded'})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            token = json.loads(response.read())
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        raise RuntimeError('Google-Drive-Anmeldung fehlgeschlagen') from None
+    access = token.get('access_token')
+    if not access:
+        raise RuntimeError('Google lieferte kein Zugriffstoken')
+    g['drive_token'] = access
+    g['drive_token_expiry'] = time.time() + max(60, int(token.get('expires_in', 3600)) - 60)
+    return access
+
+
+def gdrive_folder(db, cfg):
+    """Create and persist a dedicated folder owned by the app's drive.file scope."""
+    folder_id = kv_get(db, 'gbatemp:drive_folder_id')
+    if folder_id:
+        return folder_id
+    g = cfg['gbatemp']
+    metadata = json.dumps({'name': 'postalarm GBAtemp', 'mimeType': 'application/vnd.google-apps.folder'}).encode()
+    for attempt in range(2):
+        request = urllib.request.Request(
+            'https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=id,name',
+            data=metadata, headers={'Authorization': f"Bearer {gdrive_access_token(cfg)}",
+                                    'Content-Type': 'application/json; charset=utf-8', 'User-Agent': 'postalarm'})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                result = json.loads(response.read() or b'{}')
+            folder_id = result.get('id')
+            if not folder_id:
+                raise RuntimeError('Google Drive hat keinen Ordner angelegt')
+            kv_set(db, 'gbatemp:drive_folder_id', folder_id)
+            return folder_id
+        except urllib.error.HTTPError as err:
+            err.read()
+            if err.code == 401 and attempt == 0:
+                g['drive_token'] = None
+                g['drive_token_expiry'] = 0
+                continue
+            raise RuntimeError(f'Google Drive HTTP {err.code} beim Ordner') from None
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            raise RuntimeError('Google-Drive-Ordner konnte nicht angelegt werden') from None
+    raise RuntimeError('Google-Drive-Ordner konnte nicht angelegt werden')
+
+
+def gdrive_upload(cfg, name, content, file_id=''):
+    """Create or replace one TXT file in the configured Drive folder."""
+    g = cfg['gbatemp']
+    media = content.encode('utf-8')
+    if len(media) > 5 * 1024 * 1024:
+        raise RuntimeError('Thread-TXT überschreitet das 5-MB-Limit für Multipart-Uploads')
+    for attempt in range(2):
+        token = gdrive_access_token(cfg)
+        if file_id:
+            url = f'https://www.googleapis.com/upload/drive/v3/files/{urllib.parse.quote(file_id, safe="")}?uploadType=media&supportsAllDrives=true'
+            request = urllib.request.Request(url, data=media, method='PATCH', headers={
+                'Authorization': f'Bearer {token}', 'Content-Type': 'text/plain; charset=utf-8',
+                'User-Agent': 'postalarm',
+            })
+        else:
+            boundary = 'postalarm_' + hashlib.sha256(media[:128] + str(time.time()).encode()).hexdigest()[:24]
+            metadata = json.dumps({'name': name, 'mimeType': 'text/plain', 'parents': [g['drive_folder_id']]})
+            body = (f'--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n'
+                    f'--{boundary}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n').encode() + media + f'\r\n--{boundary}--\r\n'.encode()
+            request = urllib.request.Request('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,name',
+                                             data=body, headers={
+                'Authorization': f'Bearer {token}', 'Content-Type': f'multipart/related; boundary={boundary}',
+                'User-Agent': 'postalarm',
+            })
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                result = json.loads(response.read() or b'{}')
+            return result.get('id') or file_id
+        except urllib.error.HTTPError as err:
+            err.read()
+            if err.code == 401 and attempt == 0:
+                g['drive_token'] = None
+                g['drive_token_expiry'] = 0
+                continue
+            if err.code == 404 and file_id:
+                file_id = ''
+                continue
+            raise RuntimeError(f'Google Drive HTTP {err.code}') from None
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            raise RuntimeError('Upload zu Google Drive fehlgeschlagen') from None
+    raise RuntimeError('Upload zu Google Drive fehlgeschlagen')
+
+
+def new_gbatemp_posts(previous_id, posts):
+    if not previous_id:
+        return []
+    ids = [str(post['id']) for post in posts]
+    if previous_id in ids:
+        return posts[ids.index(previous_id) + 1:]
+    if previous_id.isdigit():
+        return [post for post in posts if post['id'].isdigit() and int(post['id']) > int(previous_id)]
+    return posts[-1:]
+
+
+def poll_gbatemp(db, cfg, tracker):
+    g = cfg['gbatemp']
+    ok = True
+    try:
+        g['drive_folder_id'] = gdrive_folder(db, cfg)
+    except Exception as exc:
+        message = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+        tracker.failed('Google Drive GBAtemp', message)
+        log.error('GBAtemp Google-Drive-Ordner nicht verfügbar: %s', message)
+        return False
+    for url in g['urls']:
+        if STOP.is_set():
+            break
+        key = f'GBAtemp {url}'
+        try:
+            thread = fetch_gbatemp_thread(g, url)
+            row = db.execute('SELECT last_post_id, file_id FROM gbatemp_threads WHERE url=?', (thread['url'],)).fetchone()
+            previous_id, file_id = row if row else ('', '')
+            added = new_gbatemp_posts(previous_id, thread['posts'])
+            for post in added:
+                item_id = f"gbatemp:{hashlib.sha256(thread['url'].encode()).hexdigest()[:16]}:{post['id']}"
+                message = post['text'] or 'Neuer Beitrag ohne Text.'
+                if post.get('links'):
+                    message += '\n' + '\n'.join(post['links'][:3])
+                if not known(db, item_id):
+                    enqueue(db, item_id, 'gbatemp', {
+                        'source': 'gbatemp', 'title': f"GBAtemp: {thread['title']}",
+                        'message': message, 'url': post['url'], 'url_title': 'Beitrag öffnen',
+                    })
+            if added or not file_id:
+                file_id = gdrive_upload(cfg, gbatemp_file_name(thread), render_gbatemp_thread(thread), file_id)
+            with db:
+                db.execute('INSERT OR REPLACE INTO gbatemp_threads VALUES (?,?,?,?)',
+                           (thread['url'], thread['posts'][-1]['id'], file_id, thread['title']))
+            tracker.ok(key)
+            if added:
+                log.info('GBAtemp %s: %d neue Beiträge, TXT in Google Drive aktualisiert', thread['title'], len(added))
+            elif not row:
+                log.info('GBAtemp %s: vorhandene Beiträge archiviert; kein Alarm für Altbestand', thread['title'])
+        except Exception as exc:
+            ok = False
+            message = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+            fails = tracker.failed(key, message)
+            log.warning('%s fehlgeschlagen (%d in Folge): %s', key, fails, message)
+    return ok
+
+
 # ================================================================ Health / Selbsttest
 
 def write_heartbeat(data, name, deadline):
@@ -1019,6 +1396,11 @@ def main():
         if not os.path.ismount(a['dir']):
             log.warning('%s ist kein gemountetes Verzeichnis: Archiv geht beim Neuerstellen des Containers verloren', a['dir'])
         threads.append(('archive', poll_archive, a['interval'], len(a['channels']) * a['timeout'] + 300))
+    if cfg['gbatemp']:
+        g = cfg['gbatemp']
+        log.info('GBAtemp: %d Threads, Intervall %ds, Google-Drive-Ordner konfiguriert',
+                 len(g['urls']), g['interval'])
+        threads.append(('gbatemp', poll_gbatemp, g['interval'], len(g['urls']) * g['timeout'] + 300))
     if cfg['test_on_start']:
         for name, *_ in [t for t in threads if t[0] in ('x', 'discord')]:
             try:
