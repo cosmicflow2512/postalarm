@@ -1,11 +1,12 @@
 # postalarm
 
-Ein Container für Unraid, der per Pushover alarmiert, sobald
+Ein Container für Unraid, der öffentliche X-, Discord- und GBAtemp-Inhalte überwacht und bei Treffern per Pushover alarmiert.
 
-- ein bestimmter **X/Twitter-Account** postet (eingebautes [RSSHub](https://docs.rsshub.app)), oder
-- ein bestimmter **Discord-User** in ausgewählten Kanälen schreibt ([DiscordChatExporter](https://github.com/Tyrrrz/DiscordChatExporter)-CLI).
+- ein bestimmter **X/Twitter-Account** postet (eingebautes [RSSHub](https://docs.rsshub.app)),
+- ein bestimmter **Discord-User** in ausgewählten Kanälen schreibt ([DiscordChatExporter](https://github.com/Tyrrrz/DiscordChatExporter)-CLI), oder
+- ein überwachter **GBAtemp-Thread** neue Beiträge erhält.
 
-Beide Quellen sind optional, mindestens eine muss gesetzt sein. Der Alarm-Modus ist je Quelle einstellbar. Keine Weboberfläche, keine offenen Ports.
+Alle Quellen sind optional. Der Alarm-Modus ist je Quelle einstellbar. Eine passwortgeschützte Weboberfläche ist verfügbar, standardmäßig aber deaktiviert und erst nach einer Portfreigabe erreichbar.
 
 Nachfolger von `tweetalarm` und `discord-author-watcher`.
 
@@ -63,6 +64,18 @@ Alte Variablennamen funktionieren weiter: `ACCOUNTS`, `MODE`, `POLL_INTERVAL`, `
 
 Der Zustand wird nicht übernommen, das ist auch nicht nötig. X markiert beim ersten Lauf alle vorhandenen Tweets als gesehen. Discord beginnt ab Start, optional mit `INITIAL_LOOKBACK_SECONDS`. Die alten Container erst stoppen, wenn postalarm läuft, sonst gibt es eine Lücke. Wenn beide parallel laufen, kommen Alarme doppelt.
 
+## Weboberfläche
+
+Die Weboberfläche verwaltet X-Benutzernamen, Discord-Channel-/Thread- und Benutzer-IDs sowie GBAtemp-Thread-URLs. Für jede Quelle gibt es einen eigenen Schalter für Überwachung und Pushover-Meldungen sowie einen Alarmmodus. Discord-Token, X-Cookie, Google-OAuth und Pushover-Schlüssel bleiben in den maskierten Unraid-Feldern.
+
+1. Im Unraid-Container die Vorlage aktualisieren.
+2. `WEBUI_ENABLED` auf `true` setzen und ein Passwort mit mindestens 12 Zeichen bei `WEBUI_PASSWORD` eintragen.
+3. Die Portfreigabe `8080` übernehmen und danach `http://<Unraid-IP>:8080` öffnen.
+
+Das Speichern startet den Postalarm-Prozess neu, damit neue Quellen und Intervallwerte wirksam werden. Warteschlange und Duplikatdaten bleiben erhalten. Nach dem ersten Speichern liegt die WebUI-Konfiguration in `/mnt/cache/appdata/postalarm/webui-config.json` und hat Vorrang vor den entsprechenden ID-/Namensfeldern in Unraid. Zum Zurücksetzen diese Datei löschen und Postalarm neu starten.
+
+Die Weboberfläche verwendet HTTP Basic Auth und ist für ein privates LAN oder VPN gedacht. Den Port nicht ins Internet weiterleiten. Bei aktiver WebUI startet RSSHub auch dann mit, wenn noch kein X-Name eingetragen ist, damit X später über die Oberfläche aktiviert werden kann.
+
 ## Konfiguration
 
 | Variable | Standard | Bedeutung |
@@ -91,7 +104,17 @@ Der Zustand wird nicht übernommen, das ist auch nicht nötig. X markiert beim e
 | `BURST_COUNT`, `BURST_DELAY`, `BURST_PRIORITY` | `10`, `2`, `1` | Burst-Modus |
 | `FAIL_ALERT_THRESHOLD`, `FAIL_ALERT_REPEAT_MIN` | `5`, `60` | Störungsmeldungen |
 | `SENT_RETENTION_DAYS` | `30` | Aufbewahrung zugestellter IDs |
+| `WEBUI_ENABLED` | `false` | Passwortgeschützte Weboberfläche einschalten |
+| `WEBUI_PASSWORD` | – | Pflicht bei aktiver WebUI, mindestens 12 Zeichen |
+| `X_NOTIFY`, `DISCORD_NOTIFY`, `GBATEMP_NOTIFY` | `true` | Pushover für neue Inhalte je Quelle an/aus; auch in der WebUI steuerbar |
 | `TEST_ON_START` | `false` | Testalarm je aktiver Quelle beim Start |
+| `GBATEMP_ENABLED` | `false` | GBAtemp-Überwachung ein/aus |
+| `GBATEMP_THREAD_URLS` | – | öffentliche GBAtemp-Thread-URLs, kommasepariert |
+| `GBATEMP_MODE` | `normal` | Pushover-Modus für neue Beiträge |
+| `GBATEMP_POLL_INTERVAL` | `300` | Abfrageintervall in Sekunden, mindestens 60 |
+| `GOOGLE_DRIVE_CLIENT_ID` | – | OAuth-Client-ID |
+| `GOOGLE_DRIVE_CLIENT_SECRET` | – | OAuth-Client-Secret |
+| `GOOGLE_DRIVE_REFRESH_TOKEN` | – | OAuth-Refresh-Token; vertraulich behandeln |
 | `PUID` / `PGID` | `99` / `100` | Benutzer im Container |
 | `TZ`, `LOG_LEVEL` | `Europe/Berlin`, `INFO` | |
 
@@ -162,6 +185,32 @@ Ablage im Pfad `/archive`:
 Jeder Lauf exportiert den Zeitraum seit dem letzten Lauf. Die Grenzen sind Discord-Message-IDs, deshalb gibt es weder Lücken noch Doppelungen. Leere Zeiträume erzeugen keine Datei. Bricht ein Export ab, wird die Teil-Datei gelöscht und beim nächsten Lauf neu versucht. Server- und Kanalnamen setzt DiscordChatExporter ein. Wird ein Kanal umbenannt, entsteht ein neuer Ordner.
 
 Bearbeitete oder gelöschte Nachrichten werden nicht nachträglich aktualisiert. Jede Datei zeigt den Stand zum Zeitpunkt des Exports. Für das Archiv gilt dasselbe ToS-Risiko wie für die Überwachung. Ein erster Komplettexport großer Kanäle erzeugt viele API-Anfragen.
+
+## GBAtemp-Threads in Google Drive
+
+Mit `GBATEMP_ENABLED=true` und `GBATEMP_THREAD_URLS` überwacht postalarm öffentliche GBAtemp-Threads. Der erste Abruf lädt den gesamten Thread als TXT in den automatisch angelegten Drive-Ordner **postalarm GBAtemp** und alarmiert nicht für den Altbestand. Bei neuen Beiträgen aktualisiert postalarm dieselbe TXT-Datei und reiht je Beitrag eine Pushover-Meldung ein. Die Datei enthält Autor, Zeit, Beitragstext und Links.
+
+Beispiel für `GBATEMP_THREAD_URLS`:
+
+```
+https://gbatemp.net/threads/do-not-bump-spam.346302/,https://gbatemp.net/threads/another-thread.123456/
+```
+
+Die Erweiterung ruft alle Seiten eines Threads ab und wartet eine Sekunde zwischen den Seiten. Das Standardintervall beträgt fünf Minuten. Eine Anmeldung wird nicht verwendet; private oder nur für eingeloggte Mitglieder sichtbare Threads funktionieren nicht.
+
+### Einmalige Google-Drive-Freigabe
+
+1. In der [Google Cloud Console](https://console.cloud.google.com/) ein Projekt anlegen und die **Google Drive API** aktivieren.
+2. Einen OAuth-Client vom Typ **Webanwendung** anlegen. Als autorisierte Weiterleitungs-URI `https://developers.google.com/oauthplayground` eintragen.
+3. Im [OAuth 2.0 Playground](https://developers.google.com/oauthplayground/) unter den Einstellungen **Use your own OAuth credentials** aktivieren und Client-ID sowie Client-Secret eintragen.
+4. Den Scope `https://www.googleapis.com/auth/drive.file` autorisieren, den Code gegen Tokens tauschen und den zurückgegebenen Refresh-Token in `GOOGLE_DRIVE_REFRESH_TOKEN` übernehmen.
+5. In Unraid `GBATEMP_ENABLED=true`, die Thread-URLs und alle drei OAuth-Werte eintragen. Beim ersten Lauf erstellt postalarm den Ordner **postalarm GBAtemp**.
+
+`drive.file` beschränkt den Zugriff auf Dateien, die postalarm selbst anlegt. Die Google-Zugangsdaten gehören nur in die maskierten Unraid-Felder, nicht ins Repository oder in eine Nachricht. Bei einem OAuth-Einwilligungsbildschirm im Status **Testing** laufen Refresh-Tokens für diese Drive-Berechtigung nach sieben Tagen ab; für den Dauerbetrieb muss die OAuth-App auf **In production** gestellt werden. Google kann dabei beim eigenen Konto einen Hinweis auf die nicht verifizierte App anzeigen.
+
+Die Drive-API nutzt Multipart-Uploads bis 5 MB pro Threaddatei. Größere TXT-Dateien werden mit einem klaren Fehler protokolliert und beim nächsten Abruf erneut versucht.
+
+Damit ChatGPT die hochgeladenen Dateien später durchsuchen kann, muss Google Drive zusätzlich in ChatGPT verbunden sein. Die Verbindung von postalarm zu Google Drive und die Verbindung von ChatGPT zu Google Drive sind zwei getrennte Freigaben.
 
 ## Sicherheitsmodell
 

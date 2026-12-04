@@ -4,16 +4,20 @@
   <Repository>ghcr.io/cosmicflow2512/postalarm:latest</Repository>
   <Registry>https://github.com/cosmicflow2512/postalarm/pkgs/container/postalarm</Registry>
   <TemplateURL>https://raw.githubusercontent.com/cosmicflow2512/postalarm/main/templates/my-postalarm.xml</TemplateURL>
+  <WebUI>http://[IP]:[PORT:8080]/</WebUI>
   <Network>bridge</Network>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
   <Support>https://github.com/cosmicflow2512/postalarm/issues</Support>
   <Project>https://github.com/cosmicflow2512/postalarm</Project>
-  <Overview>Pushover-Alarm bei neuen Posts: X-Accounts über eingebautes RSSHub, Discord-Nachrichten bestimmter User über DiscordChatExporter. Alarm-Modus je Quelle (emergency, burst, high, normal). Läuft als PUID/PGID mit reduzierten Capabilities. X-Cookie und Discord-Token unterliegen ToS-Risiken. Keine Weboberfläche, keine Ports.</Overview>
+  <Overview>Pushover-Alarm bei neuen Posts: X-Accounts, Discord-Nachrichten bestimmter User und öffentliche GBAtemp-Threads. GBAtemp-Threads werden als TXT in Google Drive archiviert. Läuft als PUID/PGID mit reduzierten Capabilities. X-Cookie und Discord-Token unterliegen ToS-Risiken. Optionale Weboberfläche auf Port 8080.</Overview>
   <Category>Tools:</Category>
   <Icon>https://raw.githubusercontent.com/cosmicflow2512/postalarm/main/templates/icon.png</Icon>
   <ExtraParams>--restart unless-stopped --log-opt max-size=10m --log-opt max-file=3 --security-opt no-new-privileges=true --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add DAC_OVERRIDE --cap-add FOWNER --memory=1g --pids-limit=512</ExtraParams>
   <Config Name="Appdata" Target="/data" Default="/mnt/cache/appdata/postalarm" Mode="rw" Description="Warteschlange, Duplikatschutz, Discord-Fortschritt" Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/postalarm</Config>
+  <Config Name="WebUI" Target="8080" Default="8080" Mode="tcp" Description="Postalarm-Weboberfläche im lokalen Netz" Type="Port" Display="always" Required="false" Mask="false">8080</Config>
+  <Config Name="WEBUI_ENABLED" Target="WEBUI_ENABLED" Default="false|true" Mode="" Description="Lokale Weboberfläche für Quellen und Pushover-Meldungen einschalten" Type="Variable" Display="always" Required="false" Mask="false">false</Config>
+  <Config Name="WEBUI_PASSWORD" Target="WEBUI_PASSWORD" Default="" Mode="" Description="WebUI-Passwort, mindestens 12 Zeichen. Nicht ins Internet freigeben" Type="Variable" Display="always" Required="false" Mask="true"/>
   <Config Name="PUSHOVER_TOKEN" Target="PUSHOVER_TOKEN" Default="" Mode="" Description="Pushover App-Token" Type="Variable" Display="always" Required="true" Mask="true"/>
   <Config Name="PUSHOVER_USER" Target="PUSHOVER_USER" Default="" Mode="" Description="Pushover User- oder Group-Key" Type="Variable" Display="always" Required="true" Mask="true"/>
   <Config Name="X_ENABLED" Target="X_ENABLED" Default="true|false" Mode="" Description="X/Twitter-Überwachung an/aus (Werte bleiben erhalten)" Type="Variable" Display="always" Required="false" Mask="false">true</Config>
@@ -38,6 +42,14 @@
   <Config Name="DISCORD_ARCHIVE_SINCE" Target="DISCORD_ARCHIVE_SINCE" Default="" Mode="" Description="Archiv: erster Export ab Datum. Leer = komplette Historie. Beispiele: 2026-10-25 (ab 02:00 dt. Zeit, UTC), 2026-10-25T00:00:00+02:00 (Sommerzeit), 2026-12-01T00:00:00+01:00 (Winterzeit)" Type="Variable" Display="advanced" Required="false" Mask="false"/>
   <Config Name="DISCORD_ARCHIVE_PARTITION" Target="DISCORD_ARCHIVE_PARTITION" Default="" Mode="" Description="Große Exporte aufteilen: Nachrichtenzahl (5000) oder Größe (20mb). Leer = eine Datei" Type="Variable" Display="advanced" Required="false" Mask="false"/>
   <Config Name="DISCORD_ARCHIVE_TIMEOUT" Target="DISCORD_ARCHIVE_TIMEOUT" Default="7200" Mode="" Description="Archiv: maximale Dauer je Kanalexport in Sekunden (60-86400). Beispiele: 1800 = 30 min, 3600 = 1 h, 7200 = 2 h (großer Erstexport)" Type="Variable" Display="advanced" Required="false" Mask="false">7200</Config>
+  <Config Name="GBATEMP_ENABLED" Target="GBATEMP_ENABLED" Default="false|true" Mode="" Description="GBAtemp-Threads überwachen, neue Beiträge melden und TXT nach Google Drive hochladen" Type="Variable" Display="always" Required="false" Mask="false">false</Config>
+  <Config Name="GBATEMP_THREAD_URLS" Target="GBATEMP_THREAD_URLS" Default="" Mode="" Description="Öffentliche GBAtemp-Thread-URLs, kommasepariert. Der Erstlauf archiviert den Bestand ohne Alarm" Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="GBATEMP_MODE" Target="GBATEMP_MODE" Default="normal|high|emergency|burst" Mode="" Description="Pushover-Alarmmodus für neue GBAtemp-Beiträge" Type="Variable" Display="always" Required="false" Mask="false">normal</Config>
+  <Config Name="GOOGLE_DRIVE_CLIENT_ID" Target="GOOGLE_DRIVE_CLIENT_ID" Default="" Mode="" Description="OAuth-Client-ID für die Google-Drive-API" Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="GOOGLE_DRIVE_CLIENT_SECRET" Target="GOOGLE_DRIVE_CLIENT_SECRET" Default="" Mode="" Description="OAuth-Client-Secret (vertraulich)" Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="GOOGLE_DRIVE_REFRESH_TOKEN" Target="GOOGLE_DRIVE_REFRESH_TOKEN" Default="" Mode="" Description="Google-OAuth-Refresh-Token (vertraulich, nicht teilen)" Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="GBATEMP_POLL_INTERVAL" Target="GBATEMP_POLL_INTERVAL" Default="300" Mode="" Description="GBAtemp: Abfrageintervall in Sekunden (min. 60)" Type="Variable" Display="advanced" Required="false" Mask="false">300</Config>
+  <Config Name="GBATEMP_REQUEST_TIMEOUT" Target="GBATEMP_REQUEST_TIMEOUT" Default="30" Mode="" Description="Timeout je Threadseite in Sekunden (5-300)" Type="Variable" Display="advanced" Required="false" Mask="false">30</Config>
   <Config Name="DISCORD_GUILD_IDS" Target="DISCORD_GUILD_IDS" Default="" Mode="" Description="Optionaler zusätzlicher Serverfilter" Type="Variable" Display="advanced" Required="false" Mask="false"/>
   <Config Name="PUSHOVER_DEVICE" Target="PUSHOVER_DEVICE" Default="" Mode="" Description="Optional: nur an dieses Gerät (z. B. iphone)" Type="Variable" Display="advanced" Required="false" Mask="false"/>
   <Config Name="PUSHOVER_SOUND" Target="PUSHOVER_SOUND" Default="" Mode="" Description="Optional: z. B. persistent, siren. Leer = Standardton" Type="Variable" Display="advanced" Required="false" Mask="false"/>

@@ -41,7 +41,9 @@ RSSHUB_DIR="${RSSHUB_DIR:-/app}"
 
 # X aus oder keine X-Accounts: kein RSSHub nötig.
 case "$(printf %s "${X_ENABLED:-true}" | tr 'A-Z' 'a-z')" in 0|false|no|off) X_OFF=1 ;; *) X_OFF= ;; esac
-if [ -n "$X_OFF" ] || [ -z "${X_ACCOUNTS:-}${ACCOUNTS:-}" ]; then
+case "$(printf %s "${WEBUI_ENABLED:-false}" | tr 'A-Z' 'a-z')" in 1|true|yes|on) WEBUI_ON=1 ;; *) WEBUI_ON= ;; esac
+if { [ -n "$X_OFF" ] || [ -z "${X_ACCOUNTS:-}${ACCOUNTS:-}" ]; } \
+  && [ -z "$WEBUI_ON" ] && [ ! -f "$DATA_DIR/webui-config.json" ]; then
   echo "[start] X deaktiviert oder keine X-Accounts gesetzt, RSSHub bleibt aus"
   unset TWITTER_AUTH_TOKEN
   exec $APP
@@ -65,7 +67,7 @@ start_rsshub() {
   cd "$RSSHUB_DIR" || return 1
   # RSSHub bekommt weder Pushover- noch Discord-Zugangsdaten.
   setsid env -u DISCORD_TOKEN -u PUSHOVER_TOKEN -u PUSHOVER_USER \
-    -u PUSHOVER_API_TOKEN -u PUSHOVER_USER_KEY npm run start &
+    -u PUSHOVER_API_TOKEN -u PUSHOVER_USER_KEY -u WEBUI_PASSWORD -u GOOGLE_DRIVE_CLIENT_ID -u GOOGLE_DRIVE_CLIENT_SECRET -u GOOGLE_DRIVE_REFRESH_TOKEN npm run start &
   RSSHUB_PID=$!
   echo "[start] warte auf RSSHub ..."
   i=0
