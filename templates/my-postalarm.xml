@@ -14,6 +14,9 @@
   <Icon>https://raw.githubusercontent.com/cosmicflow2512/postalarm/main/templates/icon.png</Icon>
   <ExtraParams>--restart unless-stopped --log-opt max-size=10m --log-opt max-file=3 --security-opt no-new-privileges=true --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add DAC_OVERRIDE --cap-add FOWNER --memory=1g --pids-limit=512</ExtraParams>
   <Config Name="Appdata" Target="/data" Default="/mnt/cache/appdata/postalarm" Mode="rw" Description="Warteschlange, Duplikatschutz, Discord-Fortschritt" Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/postalarm</Config>
+  <Config Name="WebUI" Target="8080" Default="8080" Mode="tcp" Description="Postalarm-Weboberfläche im lokalen Netz" Type="Port" Display="always" Required="false" Mask="false">8080</Config>
+  <Config Name="WEBUI_ENABLED" Target="WEBUI_ENABLED" Default="false|true" Mode="" Description="Lokale Weboberfläche für Quellen und Pushover-Meldungen einschalten" Type="Variable" Display="always" Required="false" Mask="false">false</Config>
+  <Config Name="WEBUI_PASSWORD" Target="WEBUI_PASSWORD" Default="" Mode="" Description="WebUI-Passwort, mindestens 12 Zeichen. Nicht ins Internet freigeben" Type="Variable" Display="always" Required="false" Mask="true"/>
   <Config Name="PUSHOVER_TOKEN" Target="PUSHOVER_TOKEN" Default="" Mode="" Description="Pushover App-Token" Type="Variable" Display="always" Required="true" Mask="true"/>
   <Config Name="PUSHOVER_USER" Target="PUSHOVER_USER" Default="" Mode="" Description="Pushover User- oder Group-Key" Type="Variable" Display="always" Required="true" Mask="true"/>
   <Config Name="X_ENABLED" Target="X_ENABLED" Default="true|false" Mode="" Description="X/Twitter-Überwachung an/aus (Werte bleiben erhalten)" Type="Variable" Display="always" Required="false" Mask="false">true</Config>
