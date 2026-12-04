@@ -76,6 +76,17 @@ Das Speichern startet den Postalarm-Prozess neu, damit neue Quellen und Interval
 
 Die Weboberfläche verwendet HTTP Basic Auth und ist für ein privates LAN oder VPN gedacht. Den Port nicht ins Internet weiterleiten. Bei aktiver WebUI startet RSSHub auch dann mit, wenn noch kein X-Name eingetragen ist, damit X später über die Oberfläche aktiviert werden kann.
 
+### Dashboard und Pushover-Regeln
+
+Die Übersicht aktualisiert sich alle 15 Sekunden. Sie zeigt den Abrufstatus je Dienst, offene Meldungen und die Zahl der in 24 Stunden zugestellten Meldungen. Unter **Letzte Beiträge** erscheinen bis zu zwölf Vorschauen seit Prozessstart, auch für stummgeschaltete Ziele. Speichern startet den Prozess neu und leert diese Vorschauen.
+
+1. Namen, IDs oder öffentliche Thread-URLs eintragen. Unter **Pushover-Regeln** erscheint für jedes Ziel eine Zeile.
+2. Überwachung und Pushover für die gewünschte Plattform aktivieren. **Push** bei einzelnen Zielen abwählen, um diese stumm zu schalten. Neue Ziele sind standardmäßig eingeschaltet.
+3. Optional Begriffe wie `Release, Update` eintragen. Ein Treffer als Teil des Beitragstextes genügt, unabhängig von Groß- und Kleinschreibung. Leere Felder lassen alle Texte durch. Bei Discord müssen die Regeln für Kanal und Nutzer beide passen.
+4. **Einstellungen speichern**. Für zehn archivierte GBAtemp-Threads mit zwei Benachrichtigungen bleiben alle zehn URLs eingetragen und nur zwei Push-Häkchen gesetzt.
+
+Die Regeln betreffen neue Inhaltsmeldungen. Bereits eingereihte Meldungen, Störungsmeldungen und Archivierung bleiben davon unabhängig.
+
 ## Konfiguration
 
 | Variable | Standard | Bedeutung |
