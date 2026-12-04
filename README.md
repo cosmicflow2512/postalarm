@@ -1,11 +1,12 @@
 # postalarm
 
-Ein Container für Unraid, der per Pushover alarmiert, sobald
+Ein Container für Unraid, der öffentliche X-, Discord- und GBAtemp-Inhalte überwacht und bei Treffern per Pushover alarmiert.
 
-- ein bestimmter **X/Twitter-Account** postet (eingebautes [RSSHub](https://docs.rsshub.app)), oder
-- ein bestimmter **Discord-User** in ausgewählten Kanälen schreibt ([DiscordChatExporter](https://github.com/Tyrrrz/DiscordChatExporter)-CLI).
+- ein bestimmter **X/Twitter-Account** postet (eingebautes [RSSHub](https://docs.rsshub.app)),
+- ein bestimmter **Discord-User** in ausgewählten Kanälen schreibt ([DiscordChatExporter](https://github.com/Tyrrrz/DiscordChatExporter)-CLI), oder
+- ein überwachter **GBAtemp-Thread** neue Beiträge erhält.
 
-Beide Quellen sind optional, mindestens eine muss gesetzt sein. Der Alarm-Modus ist je Quelle einstellbar. Keine Weboberfläche, keine offenen Ports.
+Alle Quellen sind optional. Der Alarm-Modus ist je Quelle einstellbar. Eine passwortgeschützte Weboberfläche ist verfügbar, standardmäßig aber deaktiviert und erst nach einer Portfreigabe erreichbar.
 
 Nachfolger von `tweetalarm` und `discord-author-watcher`.
 
@@ -63,6 +64,18 @@ Alte Variablennamen funktionieren weiter: `ACCOUNTS`, `MODE`, `POLL_INTERVAL`, `
 
 Der Zustand wird nicht übernommen, das ist auch nicht nötig. X markiert beim ersten Lauf alle vorhandenen Tweets als gesehen. Discord beginnt ab Start, optional mit `INITIAL_LOOKBACK_SECONDS`. Die alten Container erst stoppen, wenn postalarm läuft, sonst gibt es eine Lücke. Wenn beide parallel laufen, kommen Alarme doppelt.
 
+## Weboberfläche
+
+Die Weboberfläche verwaltet X-Benutzernamen, Discord-Channel-/Thread- und Benutzer-IDs sowie GBAtemp-Thread-URLs. Für jede Quelle gibt es einen eigenen Schalter für Überwachung und Pushover-Meldungen sowie einen Alarmmodus. Discord-Token, X-Cookie, Google-OAuth und Pushover-Schlüssel bleiben in den maskierten Unraid-Feldern.
+
+1. Im Unraid-Container die Vorlage aktualisieren.
+2. `WEBUI_ENABLED` auf `true` setzen und ein Passwort mit mindestens 12 Zeichen bei `WEBUI_PASSWORD` eintragen.
+3. Die Portfreigabe `8080` übernehmen und danach `http://<Unraid-IP>:8080` öffnen.
+
+Das Speichern startet den Postalarm-Prozess neu, damit neue Quellen und Intervallwerte wirksam werden. Warteschlange und Duplikatdaten bleiben erhalten. Nach dem ersten Speichern liegt die WebUI-Konfiguration in `/mnt/cache/appdata/postalarm/webui-config.json` und hat Vorrang vor den entsprechenden ID-/Namensfeldern in Unraid. Zum Zurücksetzen diese Datei löschen und Postalarm neu starten.
+
+Die Weboberfläche verwendet HTTP Basic Auth und ist für ein privates LAN oder VPN gedacht. Den Port nicht ins Internet weiterleiten. Bei aktiver WebUI startet RSSHub auch dann mit, wenn noch kein X-Name eingetragen ist, damit X später über die Oberfläche aktiviert werden kann.
+
 ## Konfiguration
 
 | Variable | Standard | Bedeutung |
@@ -91,6 +104,9 @@ Der Zustand wird nicht übernommen, das ist auch nicht nötig. X markiert beim e
 | `BURST_COUNT`, `BURST_DELAY`, `BURST_PRIORITY` | `10`, `2`, `1` | Burst-Modus |
 | `FAIL_ALERT_THRESHOLD`, `FAIL_ALERT_REPEAT_MIN` | `5`, `60` | Störungsmeldungen |
 | `SENT_RETENTION_DAYS` | `30` | Aufbewahrung zugestellter IDs |
+| `WEBUI_ENABLED` | `false` | Passwortgeschützte Weboberfläche einschalten |
+| `WEBUI_PASSWORD` | – | Pflicht bei aktiver WebUI, mindestens 12 Zeichen |
+| `X_NOTIFY`, `DISCORD_NOTIFY`, `GBATEMP_NOTIFY` | `true` | Pushover für neue Inhalte je Quelle an/aus; auch in der WebUI steuerbar |
 | `TEST_ON_START` | `false` | Testalarm je aktiver Quelle beim Start |
 | `GBATEMP_ENABLED` | `false` | GBAtemp-Überwachung ein/aus |
 | `GBATEMP_THREAD_URLS` | – | öffentliche GBAtemp-Thread-URLs, kommasepariert |
