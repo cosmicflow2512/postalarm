@@ -168,8 +168,31 @@ def apply_webui_settings():
     os.environ['GBATEMP_NOTIFY'] = str(bool(gbatemp.get('notify', True))).lower()
 
 
+    return settings
+
+
+STATUS = {}
+RECENT = []
+STATUS_LOCK = threading.Lock()
+
+
+def matches(rules, targets, message):
+    for target in targets:
+        rule = rules.get(target, {})
+        words = rule.get('words', [])
+        if not rule.get('push', True) or (words and not any(w.casefold() in message.casefold() for w in words)):
+            return False
+    return True
+
+
+def activity(source, target, message):
+    with STATUS_LOCK:
+        RECENT.insert(0, [int(time.time()), source, target, message[:160]])
+        del RECENT[12:]
+
+
 def load_config():
-    apply_webui_settings()
+    settings = apply_webui_settings() or {}
     cfg = {
         'pushover_token': secret('PUSHOVER_TOKEN', 'PUSHOVER_API_TOKEN'),
         'pushover_user': secret('PUSHOVER_USER', 'PUSHOVER_USER_KEY'),
@@ -184,6 +207,7 @@ def load_config():
         'fail_repeat': integer('FAIL_ALERT_REPEAT_MIN', 60, 1, 10080) * 60,
         'retention_days': integer('SENT_RETENTION_DAYS', 30, 1, 3650),
         'data': Path(env('DATA_DIR', 'STATE_DIR', default='/data')),
+        'rules': settings.get('rules', {}),
         'test_on_start': boolean('TEST_ON_START'),
         'notify': {
             'x': boolean('X_NOTIFY', True),
@@ -334,8 +358,8 @@ input[type=checkbox]{width:17px;height:17px;accent-color:#245a95}textarea,select
 textarea{min-height:84px;resize:vertical}select{height:42px}.hint{font-size:12px;margin:5px 0 0}
 .footer{display:flex;align-items:center;gap:14px;margin:16px 0}.save{border:0;border-radius:8px;padding:11px 20px;background:#245a95;color:white;font:inherit;font-weight:700;cursor:pointer}
 .save:hover{background:#1b4779}#status{font-weight:600}.note{margin-top:16px;padding:12px 14px;background:#eaf1f9;border-radius:8px;color:#42536d;font-size:13px}
-</style></head><body><main class="wrap"><header><h1>Postalarm</h1><div class="sub">Quellen, IDs und Pushover-Meldungen verwalten</div></header>
-<div class="grid">
+.panel{margin:16px 0}.row{display:grid;grid-template-columns:minmax(0,1fr) 90px minmax(0,1fr);gap:12px;align-items:center;padding:12px 0;border-top:1px solid #e6ebf2;overflow-wrap:anywhere}.row input[type=text]{width:100%;padding:10px;border:1px solid #c8d2df;border-radius:7px;font:inherit}#feed div,#workers div{padding:8px 0;border-top:1px solid #edf1f6;overflow-wrap:anywhere}#summary{color:#13665c;font-weight:700;margin-bottom:12px}summary{cursor:pointer;font-weight:650;margin-top:10px}@media(max-width:600px){.row{grid-template-columns:1fr 84px}.row input[type=text]{grid-column:1/-1}}</style></head><body><main class="wrap"><header><h1>Postalarm</h1><div class="sub">Quellen, IDs und Pushover-Meldungen verwalten</div></header>
+<section class="panel"><h2>Übersicht</h2><div id="summary">Lade Status …</div><div id="workers"></div><details><summary>Letzte Beiträge</summary><div id="feed"></div></details></section><div class="grid">
 <section><h2>X / Twitter</h2><div class="checks"><label class="check"><input id="x-enabled" type="checkbox"> Überwachung aktiv</label><label class="check"><input id="x-notify" type="checkbox"> Pushover bei neuen Tweets</label></div>
 <label for="x-accounts">Benutzernamen</label><textarea id="x-accounts" placeholder="name1&#10;name2"></textarea><p class="hint">Mit oder ohne @, ein Name pro Zeile oder durch Komma getrennt.</p>
 <label for="x-mode">Alarmmodus</label><select id="x-mode"></select></section>
@@ -346,7 +370,7 @@ textarea{min-height:84px;resize:vertical}select{height:42px}.hint{font-size:12px
 <section><h2>GBAtemp</h2><div class="checks"><label class="check"><input id="gbatemp-enabled" type="checkbox"> Überwachung aktiv</label><label class="check"><input id="gbatemp-notify" type="checkbox"> Pushover bei neuen Beiträgen</label></div>
 <label for="gbatemp-urls">Thread-URLs</label><textarea id="gbatemp-urls" placeholder="https://gbatemp.net/threads/beispiel.123456/"></textarea><p class="hint">Nur öffentliche Threads. Der Erstabruf archiviert den Bestand ohne Alarm.</p>
 <label for="gbatemp-mode">Alarmmodus</label><select id="gbatemp-mode"></select></section>
-</div><div class="note">Discord-Token, X-Cookie, Google-OAuth und Pushover-Schlüssel bleiben in den maskierten Unraid-Feldern. Fehler- und Wiederherstellungsmeldungen bei Ausfällen bleiben aktiv; die Schalter hier betreffen neue Inhalte.</div>
+</div><section class="panel"><h2>Pushover-Regeln</h2><p>Der Pushover-Schalter der Plattform hat Vorrang. Leer lassen für alle Beiträge oder Suchbegriffe mit Komma trennen. Bei Discord müssen Kanal und Benutzer passen.</p><div id="rules"></div></section><div class="note">Discord-Token, X-Cookie, Google-OAuth und Pushover-Schlüssel bleiben in den maskierten Unraid-Feldern. Fehler- und Wiederherstellungsmeldungen bei Ausfällen bleiben aktiv; die Schalter hier betreffen neue Inhalte.</div>
 <div class="footer"><button class="save" id="save">Einstellungen speichern</button><span id="status" role="status"></span></div></main>
 <script>
 const csrf='__CSRF__';const modes=['normal','high','emergency','burst'];
@@ -354,14 +378,43 @@ for(const id of ['x-mode','discord-mode','gbatemp-mode']){const el=document.getE
 function split(id){return document.getElementById(id).value.split(/[\n,]+/).map(x=>x.trim()).filter(Boolean)}
 function join(id,values){document.getElementById(id).value=(values||[]).join('\n')}
 function set(id,value){document.getElementById(id).checked=!!value}
+const el=id=>document.getElementById(id);
+const fields={'x-accounts':'x','discord-channels':'channel','discord-users':'user','gbatemp-urls':'thread'};
+const names={x:'X',channel:'Kanal',user:'Nutzer',thread:'Thread',discord:'Discord',gbatemp:'GBAtemp',archive:'Discord-Archiv'};
+let rules={},ready=false;
+el('save').disabled=true;
+function render(){
+ const list=el('rules');list.replaceChildren();
+ for(const [field,prefix] of Object.entries(fields)){
+ const targets=split(field).map(t=>prefix==='x'?t.replace(/^@+/,''):prefix==='thread'?t.replace(/^https:\/\/www\./i,'https://').replace(/^(https:\/\/gbatemp\.net\/threads\/[^/?#]+\.\d+)(?:[/?#].*)?$/,'$1/'):t);
+ for(const target of new Set(targets)){
+ const key=prefix+':'+target, rule=rules[key]??={push:true,words:[]};
+ const row=document.createElement('div'),title=document.createElement('strong'),toggle=document.createElement('label'),check=document.createElement('input'),words=document.createElement('input');
+ row.className='row';title.textContent=names[prefix]+' · '+target;
+ toggle.className='check';check.type='checkbox';check.checked=rule.push;check.onchange=()=>rule.push=check.checked;toggle.append(check,'Push');
+ words.type='text';words.placeholder='Alle Beiträge';words.setAttribute('aria-label','Suchbegriffe für '+target);words.value=rule.words.join(', ');words.oninput=()=>rule.words=words.value.split(',').map(w=>w.trim()).filter(Boolean);
+ row.append(title,toggle,words);list.append(row)
+ }}
+ if(!list.childElementCount)list.textContent='Trage oben einen Namen, eine ID oder einen Thread ein.';
+}
+for(const field of Object.keys(fields))el(field).oninput=render;
+function lines(id,values){el(id).replaceChildren(...values.map(v=>{const d=document.createElement('div');d.textContent=v;return d}))}
+const stamp=t=>new Date(t*1000).toLocaleString('de-DE');
+async function refresh(){try{
+ const r=await fetch('/api/status');if(!r.ok)throw Error();const d=await r.json();
+ el('summary').textContent=d.sent+' zugestellt in 24 h · '+d.pending+' ausstehend';
+ lines('workers',Object.entries(d.workers).map(([k,[state,t]])=>names[k]+' · '+state+' · '+stamp(t)));
+ lines('feed',d.recent.length?d.recent.map(([t,s,a,m])=>stamp(t)+' · '+s+' · '+a+' — '+m):['Seit dem Start keine neuen Beiträge.'])
+}catch{el('summary').textContent='Status nicht erreichbar'}}
+refresh();setInterval(refresh,15000);
 async function load(){const r=await fetch('/api/config',{cache:'no-store'});if(!r.ok)throw Error('Konfiguration konnte nicht geladen werden');const c=await r.json();
 for(const s of ['x','discord','gbatemp']){set(s+'-enabled',c[s].enabled);set(s+'-notify',c[s].notify);document.getElementById(s+'-mode').value=c[s].mode}
-join('x-accounts',c.x.accounts);join('discord-channels',c.discord.channels);join('discord-users',c.discord.users);join('discord-guilds',c.discord.guilds);join('gbatemp-urls',c.gbatemp.urls)}
+join('x-accounts',c.x.accounts);join('discord-channels',c.discord.channels);join('discord-users',c.discord.users);join('discord-guilds',c.discord.guilds);join('gbatemp-urls',c.gbatemp.urls);rules=c.rules||{};render();el('save').disabled=false}
 document.getElementById('save').addEventListener('click',async()=>{const status=document.getElementById('status');status.textContent='Speichere …';
-const body={x:{enabled:document.getElementById('x-enabled').checked,notify:document.getElementById('x-notify').checked,mode:document.getElementById('x-mode').value,accounts:split('x-accounts')},
+const body={rules,x:{enabled:document.getElementById('x-enabled').checked,notify:document.getElementById('x-notify').checked,mode:document.getElementById('x-mode').value,accounts:split('x-accounts')},
 discord:{enabled:document.getElementById('discord-enabled').checked,notify:document.getElementById('discord-notify').checked,mode:document.getElementById('discord-mode').value,channels:split('discord-channels'),users:split('discord-users'),guilds:split('discord-guilds')},
 gbatemp:{enabled:document.getElementById('gbatemp-enabled').checked,notify:document.getElementById('gbatemp-notify').checked,mode:document.getElementById('gbatemp-mode').value,urls:split('gbatemp-urls')}};
-try{const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json','X-Postalarm-CSRF':csrf},body:JSON.stringify(body)});const result=await r.json();if(!r.ok)throw Error(result.error||'Speichern fehlgeschlagen');status.textContent='Gespeichert. Postalarm startet mit den neuen Werten neu.'}catch(e){status.textContent=e.message}});
+try{const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json','X-Postalarm-CSRF':csrf},body:JSON.stringify(body)});const result=await r.json();if(!r.ok)throw Error(result.error||'Speichern fehlgeschlagen');status.textContent='Gespeichert. Lade neu …';el('save').disabled=true;setTimeout(()=>location.reload(),3500)}catch(e){status.textContent=e.message}});
 load().catch(e=>document.getElementById('status').textContent=e.message);
 </script></body></html>'''
 
@@ -416,6 +469,23 @@ def validate_webui_settings(value):
     if result['gbatemp']['enabled'] and not urls:
         raise ConfigError('GBAtemp-Überwachung ist aktiv, aber es ist keine Thread-URL eingetragen')
     result['gbatemp']['urls'] = list(dict.fromkeys(urls))
+    rules = value.get('rules', {})
+    if not isinstance(rules, dict):
+        raise ConfigError('Regeln ungültig')
+    result['rules'] = {}
+    for prefix, items in [('x', accounts), ('channel', result['discord']['channels']),
+                          ('user', result['discord']['users']), ('thread', urls)]:
+        for item in items:
+            key = prefix + ':' + item
+            if key not in rules:
+                continue
+            rule = rules[key]
+            if not isinstance(rule, dict) or type(rule.get('push')) is not bool:
+                raise ConfigError('Pushover-Regel ungültig')
+            words = _webui_list(rule.get('words'), 'Suchbegriffe')
+            if len(words) > 30 or any(len(w) > 100 for w in words):
+                raise ConfigError('Maximal 30 Suchbegriffe mit je 100 Zeichen')
+            result['rules'][key] = {'push': rule['push'], 'words': words}
     return result
 
 
@@ -461,6 +531,7 @@ def start_webui(cfg):
     if not cfg['webui']['enabled']:
         return None
     data = webui_config_data(cfg)
+    data['rules'] = cfg['rules']
     csrf_token = secrets.token_urlsafe(32)
     password = cfg['webui']['password']
 
@@ -503,6 +574,13 @@ def start_webui(cfg):
             route = urllib.parse.urlsplit(self.path).path
             if route == '/':
                 self._send(200, 'text/html; charset=utf-8', WEBUI_PAGE.replace('__CSRF__', csrf_token))
+            elif route == '/api/status':
+                with STATUS_LOCK:
+                    snapshot = {'workers': STATUS.copy(), 'recent': RECENT.copy()}
+                with sqlite3.connect(cfg['data'] / 'postalarm.sqlite3') as db:
+                    snapshot['pending'] = db.execute('SELECT count(*) FROM pending').fetchone()[0]
+                    snapshot['sent'] = db.execute('SELECT count(*) FROM sent WHERE ts>=?', (int(time.time())-86400,)).fetchone()[0]
+                self._json(200, snapshot)
             elif route == '/api/config':
                 self._json(200, data)
             else:
@@ -804,7 +882,7 @@ def item_id(item):
     return str(item.get('id') or item.get('url'))
 
 
-def ingest_x(db, account, items, send_alerts=True):
+def ingest_x(db, account, items, send_alerts=True, rules=None):
     """Neue Tweets einreihen. Erstlauf je Account markiert nur als gesehen."""
     now = int(time.time())
     first = not kv_get(db, f'x_init:{account}')
@@ -815,11 +893,14 @@ def ingest_x(db, account, items, send_alerts=True):
         for item in reversed(new):  # Feeds sind neueste zuerst -> älteste zuerst alarmieren
             tid = item_id(item)
             db.execute('INSERT OR IGNORE INTO x_seen VALUES (?,?,?)', (account, tid, now))
-            if first or not send_alerts:
+            if first:
                 continue
             payload = {'source': 'x', 'title': f'@{account} hat getwittert',
                        'message': clean(item.get('content_html') or item.get('content_text') or item.get('title')),
                        'url': item.get('url') or f'https://x.com/{account}', 'url_title': 'Tweet öffnen'}
+            activity('X', '@' + account, payload['message'])
+            if not send_alerts or not matches(rules or {}, ['x:' + account], payload['message']):
+                continue
             count += enqueue(db, f'x:{account}:{tid}', 'x', payload)
         db.execute('DELETE FROM x_seen WHERE account=? AND id NOT IN (SELECT id FROM x_seen WHERE account=? '
                    'ORDER BY ts DESC, rowid DESC LIMIT ?)', (account, account, X_KEEP_SEEN))
@@ -860,7 +941,7 @@ def poll_x(db, cfg, tracker):
             break
         key = f'X @{account}'
         try:
-            count = ingest_x(db, account, fetch_x(cfg['x'], account), cfg['x']['notify'])
+            count = ingest_x(db, account, fetch_x(cfg['x'], account), cfg['x']['notify'], cfg.get('rules'))
             tracker.ok(key)
             log.log(logging.INFO if count else logging.DEBUG, '@%s: %d neue Tweets', account, count)
         except Exception as exc:
@@ -924,7 +1005,7 @@ def export(channel, after, workdir, timeout=300, before=None):
     return doc
 
 
-def ingest_discord(db, doc, users, channels, guilds, send_alerts=True):
+def ingest_discord(db, doc, users, channels, guilds, send_alerts=True, rules=None):
     channel = str(doc['channel']['id'])
     guild = str(doc['guild']['id'])
     if (channels and channel not in channels) or (guilds and guild not in guilds):
@@ -936,7 +1017,9 @@ def ingest_discord(db, doc, users, channels, guilds, send_alerts=True):
             author = message.get('author') or {}
             if str(author.get('id')) not in users or known(db, f'discord:{mid}'):
                 continue
-            if not send_alerts:
+            body = message.get('content') or ''
+            activity('Discord', channel + ' · ' + str(author.get('id')), body)
+            if not send_alerts or not matches(rules or {}, ['channel:' + channel, 'user:' + str(author.get('id'))], body):
                 continue
             name = author.get('nickname') or author.get('name') or author.get('id')
             payload = {'source': 'discord',
@@ -1063,7 +1146,7 @@ def poll_window(db, cfg, channel, after, before):
     # exportiert. Alarme laufen trotzdem (Duplikatschutz), der Mitschnitt holt nach.
     live_ok = live_append(db, cfg, doc) if d['live'] else True
     with db:
-        count = ingest_discord(db, doc, d['users'], d['channels'], d['guilds'], d['notify'])
+        count = ingest_discord(db, doc, d['users'], d['channels'], d['guilds'], d['notify'], cfg.get('rules'))
         # Cursor nur auf empfangene Nachricht setzen, nie auf Uhrzeit: keine Lücken bei Verzögerung.
         new_after = None
         if messages and live_ok:
@@ -1519,18 +1602,19 @@ def poll_gbatemp(db, cfg, tracker):
             row = db.execute('SELECT last_post_id, file_id FROM gbatemp_threads WHERE url=?', (thread['url'],)).fetchone()
             previous_id, file_id = row if row else ('', '')
             added = new_gbatemp_posts(previous_id, thread['posts'])
+            if added or not file_id:
+                file_id = gdrive_upload(cfg, gbatemp_file_name(thread), render_gbatemp_thread(thread), file_id)
             for post in added:
                 item_id = f"gbatemp:{hashlib.sha256(thread['url'].encode()).hexdigest()[:16]}:{post['id']}"
                 message = post['text'] or 'Neuer Beitrag ohne Text.'
                 if post.get('links'):
                     message += '\n' + '\n'.join(post['links'][:3])
-                if g['notify'] and not known(db, item_id):
+                activity('GBAtemp', thread['title'], message)
+                if g['notify'] and matches(cfg.get('rules', {}), ['thread:' + url], post['text']) and not known(db, item_id):
                     enqueue(db, item_id, 'gbatemp', {
                         'source': 'gbatemp', 'title': f"GBAtemp: {thread['title']}",
                         'message': message, 'url': post['url'], 'url_title': 'Beitrag öffnen',
                     })
-            if added or not file_id:
-                file_id = gdrive_upload(cfg, gbatemp_file_name(thread), render_gbatemp_thread(thread), file_id)
             with db:
                 db.execute('INSERT OR REPLACE INTO gbatemp_threads VALUES (?,?,?,?)',
                            (thread['url'], thread['posts'][-1]['id'], file_id, thread['title']))
@@ -1618,7 +1702,11 @@ def worker(cfg, name, poll, interval, budget):
     write_heartbeat(cfg['data'], name, time.time() + budget)
     try:
         while not STOP.is_set():
+            with STATUS_LOCK:
+                STATUS[name] = ['Abruf läuft', int(time.time())]
             failed = not poll(db, cfg, tracker)
+            with STATUS_LOCK:
+                STATUS[name] = ['Abruffehler' if failed else 'Abruf erfolgreich', int(time.time())]
             try:
                 failed |= not deliver(db, cfg)
             except Exception as exc:
