@@ -2090,6 +2090,7 @@ def poll_gbatemp(db, cfg, tracker):
             # Already starts at page 1 on every poll and follows all subsequent pages.
             thread = fetch_gbatemp_thread(g, url)
             changes, file_id = gbatemp_save_observations(db, cfg, thread)
+            gbatemp_queue_attachments(db, cfg, thread)
             if folder_ok:
                 gbatemp_sync_drive(db, cfg, thread, file_id)
             tracker.ok(key)
@@ -2100,6 +2101,8 @@ def poll_gbatemp(db, cfg, tracker):
             message = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
             fails = tracker.failed(key, message)
             log.warning('%s fehlgeschlagen (%d in Folge): %s', key, fails, message)
+    if folder_ok and not STOP.is_set():
+        process_gbatemp_attachments(db, cfg)
     return ok
 
 
