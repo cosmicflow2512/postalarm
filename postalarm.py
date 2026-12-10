@@ -300,6 +300,9 @@ def load_config():
             'mode': choice('GBATEMP_MODE', 'normal', MODES),
             'interval': integer('GBATEMP_POLL_INTERVAL', 300, 60, 86400),
             'timeout': integer('GBATEMP_REQUEST_TIMEOUT', 30, 5, 300),
+            'download_attachments': boolean('GBATEMP_DOWNLOAD_ATTACHMENTS', True),
+            'attachment_backfill': boolean('GBATEMP_ATTACHMENT_BACKFILL', False),
+            'attachment_max_bytes': integer('GBATEMP_ATTACHMENT_MAX_MB', 100, 1, 500) * 1024 * 1024,
             'drive_client_id': drive_client_id,
             'drive_client_secret': drive_client_secret,
             'drive_refresh_token': drive_refresh_token,
@@ -367,8 +370,8 @@ textarea{min-height:84px;resize:vertical}select{height:42px}.hint{font-size:12px
 <label for="discord-channels">Channel- und Thread-IDs</label><textarea id="discord-channels" placeholder="123456789012345678"></textarea>
 <label for="discord-users">Benutzer-IDs, deren Nachrichten zählen</label><textarea id="discord-users" placeholder="123456789012345678"></textarea>
 <label for="discord-guilds">Server-IDs (optional)</label><textarea id="discord-guilds" placeholder="leer = alle Server"></textarea><label for="discord-mode">Alarmmodus</label><select id="discord-mode"></select></section>
-<section><h2>GBAtemp</h2><div class="checks"><label class="check"><input id="gbatemp-enabled" type="checkbox"> Überwachung aktiv</label><label class="check"><input id="gbatemp-notify" type="checkbox"> Pushover bei neuen Beiträgen</label></div>
-<label for="gbatemp-urls">Thread-URLs</label><textarea id="gbatemp-urls" placeholder="https://gbatemp.net/threads/beispiel.123456/"></textarea><p class="hint">Nur öffentliche Threads. Der Erstabruf archiviert den Bestand ohne Alarm.</p>
+<section><h2>GBAtemp</h2><div class="checks"><label class="check"><input id="gbatemp-enabled" type="checkbox"> Überwachung aktiv</label><label class="check"><input id="gbatemp-notify" type="checkbox"> Pushover bei neuen und bearbeiteten Beiträgen</label></div>
+<label for="gbatemp-urls">Thread-URLs</label><textarea id="gbatemp-urls" placeholder="https://gbatemp.net/threads/beispiel.123456/"></textarea><p class="hint">Nur öffentliche Threads. Erstabruf ohne Alarm; Änderungen und Anhang-Links werden danach ebenfalls erkannt.</p>
 <label for="gbatemp-mode">Alarmmodus</label><select id="gbatemp-mode"></select></section>
 </div><section class="panel"><h2>Pushover-Regeln</h2><p>Der Pushover-Schalter der Plattform hat Vorrang. Leer lassen für alle Beiträge oder Suchbegriffe mit Komma trennen. Bei Discord müssen Kanal und Benutzer passen.</p><div id="rules"></div></section><div class="note">Discord-Token, X-Cookie, Google-OAuth und Pushover-Schlüssel bleiben in den maskierten Unraid-Feldern. Fehler- und Wiederherstellungsmeldungen bei Ausfällen bleiben aktiv; die Schalter hier betreffen neue Inhalte.</div>
 <div class="footer"><button class="save" id="save">Einstellungen speichern</button><span id="status" role="status"></span></div></main>
@@ -667,6 +670,18 @@ def database(path):
         CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS gbatemp_threads (url TEXT PRIMARY KEY, last_post_id TEXT NOT NULL,
             file_id TEXT NOT NULL, title TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS gbatemp_post_versions (
+            url TEXT NOT NULL, post_id TEXT NOT NULL, revision INTEGER NOT NULL,
+            digest TEXT NOT NULL, observed_at TEXT NOT NULL, payload TEXT NOT NULL,
+            PRIMARY KEY (url, post_id, revision));
+        CREATE TABLE IF NOT EXISTS gbatemp_sync (
+            url TEXT PRIMARY KEY, digest TEXT NOT NULL DEFAULT '',
+            history_file_id TEXT NOT NULL DEFAULT '', history_digest TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS gbatemp_attachments (
+            id TEXT PRIMARY KEY, thread_url TEXT NOT NULL, post_id TEXT NOT NULL,
+            payload TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+            retry_at INTEGER NOT NULL DEFAULT 0, drive_id TEXT NOT NULL DEFAULT '',
+            sha256 TEXT NOT NULL DEFAULT '', filename TEXT NOT NULL DEFAULT '');
     ''')
     db.commit()
     return db
@@ -1317,6 +1332,7 @@ class GbatempParser(HTMLParser):
         self.author_depth = 0
         self.title_depth = 0
         self.title_tag_depth = 0
+        self.attachment = None
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -1336,13 +1352,26 @@ class GbatempParser(HTMLParser):
         elif self.title_depth:
             self.title_depth += 1
         if tag == 'article' and 'message--post' in classes:
-            self.post = {'id': '', 'author': attrs.get('data-author') or '', 'date': '', 'text_parts': [], 'links': []}
+            self.post = {'id': '', 'author': attrs.get('data-author') or '', 'date': '',
+                         'text_parts': [], 'links': [], 'attachments': []}
+            self.attachment = None
             raw_id = attrs.get('id') or attrs.get('data-content') or ''
             match = re.search(r'post-(\d+)', raw_id)
             if match:
                 self.post['id'] = match.group(1)
         if not self.post:
             return
+        # XenForo's attachment list can be outside the bbWrapper.
+        if tag == 'a' and attrs.get('href'):
+            parsed = urllib.parse.urlsplit(urllib.parse.urljoin('https://gbatemp.net/', attrs['href']))
+            if (parsed.scheme == 'https' and parsed.hostname in ('gbatemp.net', 'www.gbatemp.net')
+                    and re.match(r'^/attachments/[^/]+', parsed.path)):
+                self.attachment = {
+                    'url': 'https://gbatemp.net' + parsed.path,
+                    'parts': [],
+                    'metadata': [attrs[k] for k in ('title', 'download', 'data-filename',
+                                                   'data-size', 'data-file-size') if attrs.get(k)]
+                }
         if tag == 'time' and attrs.get('datetime') and not self.post['date']:
             self.post['date'] = attrs['datetime']
         if 'message-name' in classes and self.author_depth == 0 and not self.post['author']:
@@ -1371,6 +1400,12 @@ class GbatempParser(HTMLParser):
             self.title_depth -= 1
         if not self.post:
             return
+        if tag == 'a' and self.attachment:
+            attachment = self.attachment
+            self.attachment = None
+            label = ' '.join(''.join(attachment['parts']).split())
+            metadata = sorted(set(' '.join(x.split()) for x in attachment['metadata'] if x.strip()))
+            self.post['attachments'].append({'url': attachment['url'], 'label': label, 'metadata': metadata})
         if self.body_depth:
             if tag in self.BLOCKS:
                 self.post['text_parts'].append('\n')
@@ -1382,6 +1417,15 @@ class GbatempParser(HTMLParser):
             raw = ''.join(self.post.pop('text_parts'))
             self.post['text'] = re.sub(r'\n[ \t]+', '\n', re.sub(r'\n{3,}', '\n\n', raw)).strip()
             self.post['links'] = list(dict.fromkeys(self.post['links']))
+            # Merge duplicate thumbnail and filename links into one stable record.
+            grouped = {}
+            for attachment in self.post['attachments']:
+                values = grouped.setdefault(attachment['url'], set())
+                values.update(attachment['metadata'])
+                if attachment['label']:
+                    values.add(attachment['label'])
+            self.post['attachments'] = [{'url': url, 'metadata': sorted(values)}
+                                        for url, values in sorted(grouped.items())]
             if self.post['text'] or self.post['id']:
                 self.posts.append(self.post)
             self.post = None
@@ -1392,6 +1436,8 @@ class GbatempParser(HTMLParser):
         if self.title_depth:
             self.heading = (self.heading + ' ' + data).strip()
         if self.post:
+            if self.attachment:
+                self.attachment['parts'].append(data)
             if self.body_depth:
                 self.post['text_parts'].append(data)
             elif self.author_depth:
@@ -1432,6 +1478,9 @@ def fetch_gbatemp_thread(cfg, url):
             raise RuntimeError('GBAtemp-Seite ist größer als 10 MB')
         parser = GbatempParser()
         parser.feed(body.decode('utf-8', 'replace'))
+        parser.close()
+        if not any(post['id'] for post in parser.posts):
+            raise RuntimeError('Keine lesbaren Beiträge auf einer Threadseite; Abruf wird verworfen')
         if not title:
             title = parser.heading or parser.title.split('| GBAtemp')[0].strip() or 'GBAtemp Thread'
         for post in parser.posts:
@@ -1470,6 +1519,11 @@ def render_gbatemp_thread(thread):
         if post.get('links'):
             blocks.append('Links:')
             blocks.extend(f'  {link}' for link in post['links'])
+        if post.get('attachments'):
+            blocks.append('Anhänge:')
+            for attachment in post['attachments']:
+                metadata = ' | '.join(attachment.get('metadata', []))
+                blocks.append('  ' + attachment['url'] + (' (' + metadata + ')' if metadata else ''))
         blocks.extend(('', '-' * 72, ''))
     return '\n'.join(blocks).rstrip() + '\n'
 
@@ -1583,46 +1637,464 @@ def new_gbatemp_posts(previous_id, posts):
     return posts[-1:]
 
 
+def gbatemp_post_digest(post):
+    """Stable content fingerprint, ignoring link order and cosmetic line endings."""
+    text = '\n'.join(line.rstrip() for line in (post.get('text') or '').splitlines()).strip()
+    links = sorted(set(post.get('links', [])))
+    attachments = sorted(post.get('attachments', []), key=lambda item: item['url'])
+    normalized = json.dumps([text, links, attachments], ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(normalized.encode('utf-8')).hexdigest()
+
+
+def gbatemp_content_digest(content):
+    return hashlib.sha256(content.encode('utf-8')).hexdigest()
+
+
+def gbatemp_save_observations(db, cfg, thread):
+    """Commit observed versions, cursor and notification queue together, before Drive I/O."""
+    url = thread['url']
+    posts = thread['posts']
+    row = db.execute('SELECT last_post_id, file_id FROM gbatemp_threads WHERE url=?', (url,)).fetchone()
+    previous_id, file_id = row if row else ('', '')
+    added_ids = {post['id'] for post in new_gbatemp_posts(previous_id, posts)}
+    current = {
+        pid: (rev, digest, json.loads(payload))
+        for pid, rev, digest, payload in db.execute(
+            '''SELECT v.post_id, v.revision, v.digest, v.payload FROM gbatemp_post_versions v
+               JOIN (SELECT post_id, MAX(revision) AS latest FROM gbatemp_post_versions
+                     WHERE url=? GROUP BY post_id) x
+                 ON x.post_id=v.post_id AND x.latest=v.revision WHERE v.url=?''', (url, url))
+    }
+    observed_at = dt.datetime.now(dt.timezone.utc).isoformat()
+    first_id = posts[0]['id']
+    prefix = 'gbatemp:' + hashlib.sha256(url.encode()).hexdigest()[:16]
+    changes = []
+    with db:
+        for post in posts:
+            pid = post['id']
+            digest = gbatemp_post_digest(post)
+            old = current.get(pid)
+            if old and old[1] == digest:
+                continue
+            revision = old[0] + 1 if old else 1
+            db.execute('INSERT INTO gbatemp_post_versions VALUES (?,?,?,?,?,?)',
+                       (url, pid, revision, digest, observed_at, json.dumps(post, ensure_ascii=False)))
+            if not old and pid not in added_ids:
+                # New installation or migration: establish baseline silently.
+                continue
+            edit = old is not None
+            attachment_change = edit and old[2].get('attachments', []) != post.get('attachments', [])
+            label = ('Erster Beitrag bearbeitet' if pid == first_id else 'Beitrag bearbeitet') if edit else 'Neuer Beitrag'
+            if attachment_change:
+                label += ' / Anhänge geändert'
+            message = (label + '\n' if edit else '') + (post.get('text') or 'Beitrag ohne Text.')
+            if attachment_change or post.get('attachments'):
+                old_urls = {a['url'] for a in old[2].get('attachments', [])} if old else set()
+                new_urls = {a['url'] for a in post.get('attachments', [])}
+                details = ['+ ' + a for a in sorted(new_urls - old_urls)]
+                details += ['- ' + a for a in sorted(old_urls - new_urls)]
+                if attachment_change and not details:
+                    details = ['Anhang-Metadaten geändert']
+                if details:
+                    message = label + '\n' + '\n'.join(details) + '\n' + (post.get('text') or '')
+            if post.get('links'):
+                message += '\n' + '\n'.join(post['links'][:3])
+            # Revision number also distinguishes a later edit back to an old digest.
+            item_id = f'{prefix}:{pid}:edit:{revision}' if edit else f'{prefix}:{pid}'
+            filter_text = '\n'.join([post.get('text', ''), json.dumps(post.get('attachments', []), ensure_ascii=False),
+                                     old[2].get('text', '') if old else '',
+                                     json.dumps(old[2].get('attachments', []), ensure_ascii=False) if old else ''])
+            if cfg['gbatemp']['notify'] and matches(cfg.get('rules', {}), ['thread:' + url], filter_text) and not known(db, item_id):
+                enqueue(db, item_id, 'gbatemp', {
+                    'source': 'gbatemp', 'title': f"GBAtemp: {label}: {thread['title']}" if edit else f"GBAtemp: {thread['title']}",
+                    'message': message, 'url': post['url'], 'url_title': 'Beitrag öffnen',
+                })
+            changes.append((label, message))
+        last_id = posts[-1]['id']
+        if previous_id.isdigit() and int(previous_id) > int(last_id):
+            last_id = previous_id
+        db.execute('INSERT OR REPLACE INTO gbatemp_threads VALUES (?,?,?,?)',
+                   (url, last_id, file_id, thread['title']))
+        db.execute('INSERT OR IGNORE INTO gbatemp_sync (url) VALUES (?)', (url,))
+    for label, message in changes:
+        activity('GBAtemp', thread['title'], message)
+    return changes, file_id
+
+
+def render_gbatemp_history(db, thread):
+    """A separate TXT with all superseded versions, not just Drive's transient revisions."""
+    rows = db.execute(
+        '''SELECT v.revision, v.observed_at, v.digest, v.payload FROM gbatemp_post_versions v
+           WHERE v.url=? AND EXISTS (SELECT 1 FROM gbatemp_post_versions later
+                 WHERE later.url=v.url AND later.post_id=v.post_id AND later.revision>v.revision)
+           ORDER BY CAST(v.post_id AS INTEGER), v.revision''', (thread['url'],)).fetchall()
+    if not rows:
+        return ''
+    blocks = [thread['title'] + ' – Beitragsversionen', 'Thread: ' + thread['url'],
+              'Archiviert werden nur seit Aktivierung beobachtete frühere Versionen.', '']
+    for revision, timestamp, digest, payload in rows:
+        post = json.loads(payload)
+        blocks.extend([f"Beitrag #{post['id']} – Version {revision} – erfasst {timestamp}",
+                       'SHA-256: ' + digest, ''])
+        blocks.append(render_gbatemp_thread(dict(thread, posts=[post])))
+    return '\n'.join(blocks)
+
+
+def gbatemp_sync_drive(db, cfg, thread, file_id):
+    """Retry failed uploads on later polls, even when no new post or edit occurred."""
+    url = thread['url']
+    digest, history_id, history_digest = db.execute(
+        'SELECT digest, history_file_id, history_digest FROM gbatemp_sync WHERE url=?', (url,)).fetchone()
+    content = render_gbatemp_thread(thread)
+    new_digest = gbatemp_content_digest(content)
+    if new_digest != digest or not file_id:
+        file_id = gdrive_upload(cfg, gbatemp_file_name(thread), content, file_id)
+        if not file_id:
+            raise RuntimeError('Google Drive lieferte keine Datei-ID')
+        with db:
+            db.execute('UPDATE gbatemp_threads SET file_id=? WHERE url=?', (file_id, url))
+            db.execute('UPDATE gbatemp_sync SET digest=? WHERE url=?', (new_digest, url))
+    history = render_gbatemp_history(db, thread)
+    if history:
+        new_history_digest = gbatemp_content_digest(history)
+        if new_history_digest != history_digest or not history_id:
+            name = gbatemp_file_name(thread).removesuffix('.txt') + '-history.txt'
+            history_id = gdrive_upload(cfg, name, history, history_id)
+            if not history_id:
+                raise RuntimeError('Google Drive lieferte keine Verlaufsdatei-ID')
+            with db:
+                db.execute('UPDATE gbatemp_sync SET history_file_id=?, history_digest=? WHERE url=?',
+                           (history_id, new_history_digest, url))
+
+
+
+# ================================================================ GBAtemp attachment archive
+
+IMAGE_EXTENSIONS = {'jpg', 'jpeg', 'jpe', 'jfif', 'png', 'gif', 'webp', 'bmp', 'ico',
+                    'svg', 'svgz', 'tif', 'tiff', 'avif', 'heic', 'heif', 'apng', 'psd',
+                    'jxl', 'dng', 'raw'}
+ATTACHMENT_CHUNK = 4 * 1024 * 1024
+
+
+class AttachmentSkip(Exception):
+    """Unsupported file or size; retain the reason in the local archive state."""
+
+
+def attachment_url_allowed(url):
+    try:
+        p = urllib.parse.urlsplit(url)
+        return (p.scheme == 'https' and p.hostname in ('gbatemp.net', 'www.gbatemp.net')
+                and p.port in (None, 443) and not p.username and not p.password
+                and re.fullmatch(r'/attachments/[^/]+/?', p.path) is not None)
+    except ValueError:
+        return False
+
+
+class AttachmentRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not attachment_url_allowed(newurl):
+            raise AttachmentSkip('Anhang verweist auf eine nicht erlaubte Download-Adresse')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class DriveNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def attachment_is_image(attachment):
+    slug = urllib.parse.unquote(urllib.parse.urlsplit(attachment['url']).path.rstrip('/').split('/')[-1])
+    match = re.search(r'[.-]([a-zA-Z0-9]+)\.\d+$', slug)
+    if match and match.group(1).lower() in IMAGE_EXTENSIONS:
+        return True
+    names = [name for name in attachment.get('metadata', []) if re.search(r'\.[a-zA-Z0-9]{2,8}$', name)]
+    return bool(names) and all(name.rsplit('.', 1)[-1].lower() in IMAGE_EXTENSIONS for name in names)
+
+
+def attachment_key(thread_url, attachment):
+    identity = [thread_url, attachment['url'], sorted(set(attachment.get('metadata', [])))]
+    return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+
+
+def gbatemp_queue_attachments(db, cfg, thread):
+    """Seed existing attachments silently, then persist new/changed ones independently of Push."""
+    g = cfg['gbatemp']
+    if not g.get('download_attachments', True):
+        return
+    url = thread['url']
+    baseline_key = 'gbatemp:attachment-baseline:' + hashlib.sha256(url.encode()).hexdigest()
+    baseline = kv_get(db, baseline_key, False)
+    with db:
+        for post in thread['posts']:
+            for attachment in post.get('attachments', []):
+                if not attachment_url_allowed(attachment['url']) or attachment_is_image(attachment):
+                    continue
+                aid = attachment_key(url, attachment)
+                status = 'pending' if baseline or g.get('attachment_backfill', False) else 'baseline'
+                db.execute('INSERT OR IGNORE INTO gbatemp_attachments (id, thread_url, post_id, payload, status) VALUES (?,?,?,?,?)',
+                           (aid, url, post['id'], json.dumps(attachment, ensure_ascii=False), status))
+        db.execute('INSERT OR REPLACE INTO kv VALUES (?,?)', (baseline_key, json.dumps(True)))
+        if g.get('attachment_backfill', False):
+            db.execute("UPDATE gbatemp_attachments SET status='pending' WHERE thread_url=? AND status='baseline'", (url,))
+
+
+def attachment_filename(headers, attachment):
+    name = headers.get_filename()
+    if not name:
+        for value in attachment.get('metadata', []):
+            if re.fullmatch(r'[^/\\\r\n]{1,240}\.[A-Za-z0-9]{1,12}', value):
+                name = value
+                break
+    if not name:
+        slug = urllib.parse.unquote(urllib.parse.urlsplit(attachment['url']).path.rstrip('/').split('/')[-1])
+        name = re.sub(r'-([a-zA-Z0-9]+)\.\d+$', r'.\1', slug)
+    # No path components or control characters; preserve the extension.
+    name = re.split(r'[/\\]', name)[-1]
+    name = re.sub(r'[\x00-\x1f\x7f<>:"|?*]', '_', name).strip(' .')
+    if not name:
+        name = 'attachment.bin'
+    if len(name) > 160:
+        stem, suffix = os.path.splitext(name)
+        name = stem[:140] + suffix[:20]
+    return name
+
+
+def attachment_image_bytes(data):
+    return (data.startswith((b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff', b'GIF87a', b'GIF89a',
+                             b'BM', b'II*\x00', b'MM\x00*', b'\x00\x00\x01\x00'))
+            or (data.startswith(b'RIFF') and data[8:12] == b'WEBP')
+            or (data[4:8] == b'ftyp' and data[8:12] in (b'avif', b'heic', b'heix', b'mif1'))
+            or b'<svg' in data[:512].lower())
+
+
+def download_gbatemp_attachment(cfg, attachment, target):
+    """Download only native public attachment links; never follow arbitrary external links."""
+    if not attachment_url_allowed(attachment['url']) or attachment_is_image(attachment):
+        raise AttachmentSkip('Bild oder nicht öffentlicher GBAtemp-Anhang')
+    request = urllib.request.Request(attachment['url'], headers={
+        'User-Agent': 'Mozilla/5.0 (compatible; postalarm/1.0; +https://github.com/cosmicflow2512/postalarm)',
+        'Accept': '*/*', 'Accept-Encoding': 'identity'})
+    opener = urllib.request.build_opener(AttachmentRedirect())
+    limit = cfg['gbatemp']['attachment_max_bytes']
+    deadline = time.monotonic() + 180
+    sha = hashlib.sha256()
+    md5 = hashlib.md5(usedforsecurity=False)
+    size = 0
+    with opener.open(request, timeout=30) as response:
+        if not attachment_url_allowed(response.geturl()):
+            raise AttachmentSkip('Ungültige Download-Adresse')
+        mime = response.headers.get_content_type().lower()
+        name = attachment_filename(response.headers, attachment)
+        if mime.startswith('image/') or name.rsplit('.', 1)[-1].lower() in IMAGE_EXTENSIONS:
+            raise AttachmentSkip('Bilddatei')
+        if mime in ('text/html', 'application/xhtml+xml') and response.headers.get_content_disposition() != 'attachment':
+            raise RuntimeError('GBAtemp lieferte eine Webseite statt einer Datei')
+        length = response.headers.get('Content-Length')
+        if length and length.isdigit() and int(length) > limit:
+            raise AttachmentSkip('Datei überschreitet das Größenlimit')
+        while True:
+            if STOP.is_set() or time.monotonic() > deadline:
+                raise RuntimeError('Anhang-Download abgebrochen oder Timeout')
+            chunk = response.read(256 * 1024)
+            if not chunk:
+                break
+            if size == 0:
+                if attachment_image_bytes(chunk):
+                    raise AttachmentSkip('Bilddatei')
+                if (b'<html' in chunk[:512].lower() or b'<!doctype html' in chunk[:512].lower()) and response.headers.get_content_disposition() != 'attachment':
+                    raise RuntimeError('GBAtemp lieferte eine HTML-Seite statt einer Datei')
+            size += len(chunk)
+            if size > limit:
+                raise AttachmentSkip('Datei überschreitet das Größenlimit')
+            sha.update(chunk)
+            md5.update(chunk)
+            target.write(chunk)
+        if length and length.isdigit() and int(length) != size:
+            raise RuntimeError('Anhang unvollständig heruntergeladen')
+    if not size:
+        raise AttachmentSkip('Leere Datei')
+    target.seek(0)
+    return name, size, sha.hexdigest(), md5.hexdigest()
+
+
+def attachment_drive_request(cfg, url, method='GET', data=None, headers=None, allow=()):
+    """No redirects or credential leakage; return status, headers and bounded JSON body."""
+    if urllib.parse.urlsplit(url).scheme != 'https' or urllib.parse.urlsplit(url).hostname != 'www.googleapis.com':
+        raise RuntimeError('Ungültiger Google-Drive-Endpunkt')
+    for attempt in range(2):
+        auth = {'Authorization': 'Bearer ' + gdrive_access_token(cfg), 'User-Agent': 'postalarm'}
+        auth.update(headers or {})
+        req = urllib.request.Request(url, data=data, method=method, headers=auth)
+        try:
+            with urllib.request.build_opener(DriveNoRedirect()).open(req, timeout=45) as response:
+                return response.status, response.headers, response.read(1024 * 1024)
+        except urllib.error.HTTPError as err:
+            with err:
+                if err.code in allow:
+                    return err.code, err.headers, err.read(1024 * 1024)
+                if err.code == 401 and attempt == 0:
+                    cfg['gbatemp']['drive_token'] = None
+                    cfg['gbatemp']['drive_token_expiry'] = 0
+                    continue
+                raise RuntimeError(f'Google Drive HTTP {err.code} (Anhang)') from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise RuntimeError('Google-Drive-Anhang-Upload fehlgeschlagen') from None
+    raise RuntimeError('Google-Drive-Anmeldung fehlgeschlagen')
+
+
+def attachment_drive_id(cfg):
+    _, _, body = attachment_drive_request(cfg, 'https://www.googleapis.com/drive/v3/files/generateIds?count=1&space=drive')
+    ids = json.loads(body).get('ids', [])
+    if not ids:
+        raise RuntimeError('Google Drive lieferte keine Datei-ID')
+    return ids[0]
+
+
+def attachment_drive_get(cfg, file_id):
+    url = 'https://www.googleapis.com/drive/v3/files/' + urllib.parse.quote(file_id, safe='')
+    status, _, body = attachment_drive_request(cfg, url + '?fields=id,trashed,size,md5Checksum,mimeType&supportsAllDrives=true', allow=(404,))
+    return None if status == 404 else json.loads(body)
+
+
+def attachment_drive_folder(db, cfg, thread_url):
+    key = 'gbatemp:attachment-folder:' + hashlib.sha256(thread_url.encode()).hexdigest()
+    folder_id = kv_get(db, key)
+    if not folder_id:
+        folder_id = attachment_drive_id(cfg)
+        kv_set(db, key, folder_id)
+    existing = attachment_drive_get(cfg, folder_id)
+    if not existing:
+        thread_id = thread_url.rstrip('/').rsplit('.', 1)[-1]
+        metadata = {'id': folder_id, 'name': 'Anhänge – Thread ' + thread_id,
+                    'mimeType': 'application/vnd.google-apps.folder',
+                    'parents': [cfg['gbatemp']['drive_folder_id']]}
+        attachment_drive_request(cfg, 'https://www.googleapis.com/drive/v3/files?supportsAllDrives=true',
+                                 'POST', json.dumps(metadata).encode(),
+                                 {'Content-Type': 'application/json; charset=utf-8'}, allow=(409,))
+        existing = attachment_drive_get(cfg, folder_id)
+    if not existing or existing.get('trashed') or existing.get('mimeType') != 'application/vnd.google-apps.folder':
+        raise RuntimeError('GBAtemp-Anhang-Ordner nicht verfügbar')
+    return folder_id
+
+
+def upload_gbatemp_attachment(cfg, file_id, folder_id, filename, stream, size, md5, sha):
+    """Use a preallocated Drive ID and resumable upload; retry cannot create a duplicate."""
+    existing = attachment_drive_get(cfg, file_id)
+    if existing:
+        if not existing.get('trashed') and existing.get('md5Checksum') == md5 and str(existing.get('size')) == str(size):
+            return
+        raise RuntimeError('Google-Drive-Datei-ID existiert mit abweichendem Inhalt')
+    metadata = {'id': file_id, 'name': filename, 'parents': [folder_id],
+                'appProperties': {'postalarm_sha256': sha}}
+    status, headers, _ = attachment_drive_request(
+        cfg, 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,md5Checksum,size',
+        'POST', json.dumps(metadata).encode(), {'Content-Type': 'application/json; charset=utf-8',
+        'X-Upload-Content-Type': 'application/octet-stream', 'X-Upload-Content-Length': str(size)}, allow=(409,))
+    if status != 409:
+        session = headers.get('Location')
+        if not session:
+            raise RuntimeError('Google Drive lieferte keine Upload-Sitzung')
+        offset = 0
+        deadline = time.monotonic() + 240
+        while offset < size:
+            if STOP.is_set() or time.monotonic() > deadline:
+                raise RuntimeError('Anhang-Upload abgebrochen oder Timeout')
+            stream.seek(offset)
+            data = stream.read(min(ATTACHMENT_CHUNK, size - offset))
+            if not data:
+                raise RuntimeError('Lokale Anhang-Datei unvollständig')
+            end = offset + len(data) - 1
+            status, response_headers, _ = attachment_drive_request(cfg, session, 'PUT', data,
+                {'Content-Type': 'application/octet-stream', 'Content-Range': f'bytes {offset}-{end}/{size}'}, allow=(308,))
+            if status in (200, 201):
+                break
+            match = re.fullmatch(r'bytes=0-(\d+)', response_headers.get('Range', ''))
+            if status != 308 or not match or not offset < int(match.group(1)) + 1 <= end + 1:
+                raise RuntimeError('Google Drive bestätigte keinen Upload-Fortschritt')
+            offset = int(match.group(1)) + 1
+    existing = attachment_drive_get(cfg, file_id)
+    if not existing or existing.get('trashed') or existing.get('md5Checksum') != md5 or str(existing.get('size')) != str(size):
+        raise RuntimeError('Google-Drive-Anhang konnte nicht verifiziert werden')
+
+
+def process_gbatemp_attachments(db, cfg):
+    """Bound work per poll. Failed transfers are retried; no file is executed or extracted."""
+    g = cfg['gbatemp']
+    if not g.get('download_attachments', True):
+        return
+    # Only active threads, and one download per poll so large files do not starve monitoring.
+    urls = g['urls']
+    if not urls:
+        return
+    placeholders = ','.join('?' for _ in urls)
+    row = db.execute(f"SELECT id, thread_url, post_id, payload, attempts, drive_id, sha256 FROM gbatemp_attachments "
+                     f"WHERE status='pending' AND retry_at<=? AND thread_url IN ({placeholders}) "
+                     "ORDER BY retry_at, rowid LIMIT 1", (int(time.time()), *urls)).fetchone()
+    if not row:
+        return
+    aid, url, post_id, payload, attempts, file_id, previous_sha = row
+    try:
+        with tempfile.TemporaryFile(dir=cfg['data']) as stream:
+            name, size, sha, md5 = download_gbatemp_attachment(cfg, json.loads(payload), stream)
+            if previous_sha and previous_sha != sha:
+                # A server-side replacement under the same URL needs a new Drive object.
+                file_id = ''
+            duplicate = db.execute("SELECT drive_id FROM gbatemp_attachments WHERE thread_url=? AND sha256=? AND status='done' LIMIT 1",
+                                   (url, sha)).fetchone()
+            if duplicate:
+                file_id = duplicate[0]
+            else:
+                folder_id = attachment_drive_folder(db, cfg, url)
+                if not file_id:
+                    file_id = attachment_drive_id(cfg)
+                with db:
+                    db.execute('UPDATE gbatemp_attachments SET drive_id=?, sha256=?, filename=? WHERE id=?',
+                               (file_id, sha, name, aid))
+                upload_gbatemp_attachment(cfg, file_id, folder_id, f'{post_id}-{name}', stream, size, md5, sha)
+            with db:
+                db.execute("UPDATE gbatemp_attachments SET status='done', drive_id=?, sha256=?, filename=? WHERE id=?",
+                           (file_id, sha, name, aid))
+            log.info('GBAtemp-Anhang #%s: %d Bytes in Drive archiviert', post_id, size)
+    except AttachmentSkip as exc:
+        with db:
+            db.execute("UPDATE gbatemp_attachments SET status='skipped' WHERE id=?", (aid,))
+        log.info('GBAtemp-Anhang #%s übersprungen: %s', post_id, exc)
+    except Exception as exc:
+        delay = min(3600, 60 * 2 ** min(attempts, 6))
+        with db:
+            db.execute('UPDATE gbatemp_attachments SET attempts=attempts+1, retry_at=? WHERE id=?',
+                       (int(time.time()) + delay, aid))
+        # Never log session URLs or remote response bodies.
+        log.warning('GBAtemp-Anhang #%s: %s, neuer Versuch frühestens in %ds',
+                    post_id, type(exc).__name__, delay)
+
+
+
 def poll_gbatemp(db, cfg, tracker):
     g = cfg['gbatemp']
     ok = True
+    folder_ok = True
     try:
         g['drive_folder_id'] = gdrive_folder(db, cfg)
+        tracker.ok('Google Drive GBAtemp')
     except Exception as exc:
         message = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
         tracker.failed('Google Drive GBAtemp', message)
         log.error('GBAtemp Google-Drive-Ordner nicht verfügbar: %s', message)
-        return False
+        folder_ok = ok = False
     for url in g['urls']:
         if STOP.is_set():
             break
         key = f'GBAtemp {url}'
         try:
+            # Already starts at page 1 on every poll and follows all subsequent pages.
             thread = fetch_gbatemp_thread(g, url)
-            row = db.execute('SELECT last_post_id, file_id FROM gbatemp_threads WHERE url=?', (thread['url'],)).fetchone()
-            previous_id, file_id = row if row else ('', '')
-            added = new_gbatemp_posts(previous_id, thread['posts'])
-            if added or not file_id:
-                file_id = gdrive_upload(cfg, gbatemp_file_name(thread), render_gbatemp_thread(thread), file_id)
-            for post in added:
-                item_id = f"gbatemp:{hashlib.sha256(thread['url'].encode()).hexdigest()[:16]}:{post['id']}"
-                message = post['text'] or 'Neuer Beitrag ohne Text.'
-                if post.get('links'):
-                    message += '\n' + '\n'.join(post['links'][:3])
-                activity('GBAtemp', thread['title'], message)
-                if g['notify'] and matches(cfg.get('rules', {}), ['thread:' + url], post['text']) and not known(db, item_id):
-                    enqueue(db, item_id, 'gbatemp', {
-                        'source': 'gbatemp', 'title': f"GBAtemp: {thread['title']}",
-                        'message': message, 'url': post['url'], 'url_title': 'Beitrag öffnen',
-                    })
-            with db:
-                db.execute('INSERT OR REPLACE INTO gbatemp_threads VALUES (?,?,?,?)',
-                           (thread['url'], thread['posts'][-1]['id'], file_id, thread['title']))
+            changes, file_id = gbatemp_save_observations(db, cfg, thread)
+            if folder_ok:
+                gbatemp_sync_drive(db, cfg, thread, file_id)
             tracker.ok(key)
-            if added:
-                log.info('GBAtemp %s: %d neue Beiträge, TXT in Google Drive aktualisiert', thread['title'], len(added))
-            elif not row:
-                log.info('GBAtemp %s: vorhandene Beiträge archiviert; kein Alarm für Altbestand', thread['title'])
+            if changes:
+                log.info('GBAtemp %s: %d neue/geänderte Beiträge erfasst', thread['title'], len(changes))
         except Exception as exc:
             ok = False
             message = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
