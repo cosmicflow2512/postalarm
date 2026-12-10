@@ -300,6 +300,9 @@ def load_config():
             'mode': choice('GBATEMP_MODE', 'normal', MODES),
             'interval': integer('GBATEMP_POLL_INTERVAL', 300, 60, 86400),
             'timeout': integer('GBATEMP_REQUEST_TIMEOUT', 30, 5, 300),
+            'download_attachments': boolean('GBATEMP_DOWNLOAD_ATTACHMENTS', True),
+            'attachment_backfill': boolean('GBATEMP_ATTACHMENT_BACKFILL', False),
+            'attachment_max_bytes': integer('GBATEMP_ATTACHMENT_MAX_MB', 100, 1, 500) * 1024 * 1024,
             'drive_client_id': drive_client_id,
             'drive_client_secret': drive_client_secret,
             'drive_refresh_token': drive_refresh_token,
@@ -674,6 +677,11 @@ def database(path):
         CREATE TABLE IF NOT EXISTS gbatemp_sync (
             url TEXT PRIMARY KEY, digest TEXT NOT NULL DEFAULT '',
             history_file_id TEXT NOT NULL DEFAULT '', history_digest TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS gbatemp_attachments (
+            id TEXT PRIMARY KEY, thread_url TEXT NOT NULL, post_id TEXT NOT NULL,
+            payload TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+            retry_at INTEGER NOT NULL DEFAULT 0, drive_id TEXT NOT NULL DEFAULT '',
+            sha256 TEXT NOT NULL DEFAULT '', filename TEXT NOT NULL DEFAULT '');
     ''')
     db.commit()
     return db
@@ -1757,6 +1765,1047 @@ def gbatemp_sync_drive(db, cfg, thread, file_id):
             with db:
                 db.execute('UPDATE gbatemp_sync SET history_file_id=?, history_digest=? WHERE url=?',
                            (history_id, new_history_digest, url))
+
+
+
+# ================================================================ GBAtemp attachment archive
+
+IMAGE_EXTENSIONS = {'jpg', 'jpeg', 'jpe', 'jfif', 'png', 'gif', 'webp', 'bmp', 'ico',
+                    'svg', 'svgz', 'tif', 'tiff', 'avif', 'heic', 'heif', 'apng', 'psd',
+                    'jxl', 'dng', 'raw'}
+ATTACHMENT_CHUNK = 4 * 1024 * 1024
+
+
+class AttachmentSkip(Exception):
+    """Unsupported file or size; retain the reason in the local archive state."""
+
+
+def attachment_url_allowed(url):
+    try:
+        p = urllib.parse.urlsplit(url)
+        return (p.scheme == 'https' and p.hostname in ('gbatemp.net', 'www.gbatemp.net')
+                and p.port in (None, 443) and not p.username and not p.password
+                and re.fullmatch(r'/attachments/[^/]+/?', p.path) is not None)
+    except ValueError:
+        return False
+
+
+class AttachmentRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not attachment_url_allowed(newurl):
+            raise AttachmentSkip('Anhang verweist auf eine nicht erlaubte Download-Adresse')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class DriveNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def attachment_is_image(attachment):
+    slug = urllib.parse.unquote(urllib.parse.urlsplit(attachment['url']).path.rstrip('/').split('/')[-1])
+    match = re.search(r'[.-]([a-zA-Z0-9]+)\.\d+
+    g = cfg['gbatemp']
+    ok = True
+    folder_ok = True
+    try:
+        g['drive_folder_id'] = gdrive_folder(db, cfg)
+        tracker.ok('Google Drive GBAtemp')
+    except Exception as exc:
+        message = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+        tracker.failed('Google Drive GBAtemp', message)
+        log.error('GBAtemp Google-Drive-Ordner nicht verfügbar: %s', message)
+        folder_ok = ok = False
+    for url in g['urls']:
+        if STOP.is_set():
+            break
+        key = f'GBAtemp {url}'
+        try:
+            # Already starts at page 1 on every poll and follows all subsequent pages.
+            thread = fetch_gbatemp_thread(g, url)
+            changes, file_id = gbatemp_save_observations(db, cfg, thread)
+            gbatemp_queue_attachments(db, cfg, thread)
+            if folder_ok:
+                gbatemp_sync_drive(db, cfg, thread, file_id)
+            tracker.ok(key)
+            if changes:
+                log.info('GBAtemp %s: %d neue/geänderte Beiträge erfasst', thread['title'], len(changes))
+        except Exception as exc:
+            ok = False
+            message = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+            fails = tracker.failed(key, message)
+            log.warning('%s fehlgeschlagen (%d in Folge): %s', key, fails, message)
+    if folder_ok and not STOP.is_set():
+        process_gbatemp_attachments(db, cfg)
+    return ok
+
+
+# ================================================================ Health / Selbsttest
+
+def write_heartbeat(data, name, deadline):
+    tmp = data / f'heartbeat-{name}.tmp'
+    tmp.write_text(str(int(deadline)))
+    tmp.replace(data / f'heartbeat-{name}')
+
+
+def healthcheck():
+    data = Path(env('DATA_DIR', 'STATE_DIR', default='/data'))
+    beats = sorted(b for b in data.glob('heartbeat-*') if not b.name.endswith('.tmp'))
+    if not beats:
+        print('kein Heartbeat')
+        return 1
+    for beat in beats:
+        try:
+            deadline = int(beat.read_text())
+        except (OSError, ValueError):
+            print(f'{beat.name} unlesbar')
+            return 1
+        if time.time() > deadline:
+            print(f'{beat.name} überfällig')
+            return 1
+    return 0
+
+
+def self_test():
+    """Prüft das fertige Image: CA-Zertifikate, SQLite, Schreibrechte, DCE-Start."""
+    data = Path(env('DATA_DIR', 'STATE_DIR', default='/data'))
+    paths = ssl.get_default_verify_paths()
+    has_ca = ssl.create_default_context().cert_store_stats().get('x509_ca') or \
+        (paths.capath and any(Path(paths.capath).glob('*.0')))
+    if not has_ca:
+        raise ConfigError('Selbsttest: keine CA-Zertifikate gefunden')
+    with tempfile.TemporaryDirectory(dir=data) as tmp:
+        database(Path(tmp) / 'test.sqlite3').close()
+        errors = Path(tmp) / 'stderr.log'
+        try:
+            code = run_dce(['--help'], 60, errors)
+        except OSError as err:
+            raise ConfigError(f'Selbsttest: DiscordChatExporter nicht ausführbar ({err})') from None
+        if code != 0:
+            tail = ' | '.join(errors.read_text(errors='replace').strip().splitlines()[-3:])[:500]
+            raise ConfigError(f'Selbsttest: DiscordChatExporter startet nicht (exit={code}): {tail}')
+    print(f'ok: python {sys.version.split()[0]}, {ssl.OPENSSL_VERSION}, sqlite {sqlite3.sqlite_version}, '
+          f'uid={os.getuid()} gid={os.getgid()}')
+    return 0
+
+
+def test_alert(cfg, source):
+    """Testalarm über den echten Alarmweg der Quelle (Emergency mit kurzer Laufzeit)."""
+    payload = {'source': source, 'title': f'[TEST] postalarm {source}',
+               'message': 'Testalarm. Wenn du das liest, funktioniert die Alarmkette.',
+               'url': 'https://pushover.net', 'url_title': 'Pushover'}
+    mode = source_mode(cfg, source)
+    for i, fields in enumerate(alert_messages({**cfg, 'emergency_expire': 120}, mode, payload)):
+        if i and mode == 'burst':
+            time.sleep(cfg['burst_delay'])
+        push(cfg, fields)
+    log.info('Testalarm %s gesendet (Modus %s)', source, mode)
+
+
+# ================================================================ Hauptschleife
+
+def worker(cfg, name, poll, interval, budget):
+    db = database(cfg['data'] / 'postalarm.sqlite3')
+    tracker = FailureTracker(cfg)
+    failures, last_prune = 0, 0.0
+    write_heartbeat(cfg['data'], name, time.time() + budget)
+    try:
+        while not STOP.is_set():
+            with STATUS_LOCK:
+                STATUS[name] = ['Abruf läuft', int(time.time())]
+            failed = not poll(db, cfg, tracker)
+            with STATUS_LOCK:
+                STATUS[name] = ['Abruffehler' if failed else 'Abruf erfolgreich', int(time.time())]
+            try:
+                failed |= not deliver(db, cfg)
+            except Exception as exc:
+                failed = True
+                log.error('Zustellung fehlgeschlagen (%s); Warteschlange bleibt erhalten', type(exc).__name__)
+            if name == 'discord' and time.time() - last_prune > 86400:
+                prune(db, cfg['retention_days'])
+                last_prune = time.time()
+            failures = min(failures + 1, 4) if failed else 0
+            # Erfolg: normales Intervall. Fehler: Backoff, höchstens 15 min (auch beim Archiv).
+            base = interval(db, cfg) if callable(interval) else interval
+            wait = min(min(base, 300) * 2 ** failures, 900) if failures else base
+            write_heartbeat(cfg['data'], name, time.time() + wait + budget)
+            STOP.wait(wait)
+    except Exception as exc:
+        log.error('%s-Thread abgestürzt (%s); Container wird beendet', name, type(exc).__name__)
+        CRASHED.set()
+        STOP.set()
+        raise
+    finally:
+        db.close()
+
+
+def main():
+    logging.basicConfig(level=env('LOG_LEVEL', default='INFO').upper(),
+                        format='%(asctime)s %(levelname)s %(message)s', stream=sys.stdout)
+    cfg = load_config()
+    data = cfg['data']
+    data.mkdir(parents=True, exist_ok=True)
+    if os.getuid() == 0:
+        log.warning('Läuft als root; PUID/PGID im Container setzen')
+    lock = (data / 'postalarm.lock').open('w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise ConfigError(f'{data} wird bereits von einer anderen Instanz verwendet') from None
+    for stale in data.glob('heartbeat-*'):
+        stale.unlink()
+    db = database(data / 'postalarm.sqlite3')
+    if cfg['discord']:
+        initial = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=cfg['discord']['lookback'])).isoformat()
+        with db:
+            for channel in cfg['discord']['channels']:
+                db.execute('INSERT OR IGNORE INTO cursors VALUES (?,?)', (channel, initial))
+    db.close()
+    start_webui(cfg)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: STOP.set())
+
+    threads = []
+    if cfg['x']:
+        x = cfg['x']
+        log.info('X: %s via %s, Intervall %ds, Modus %s', ', '.join('@' + a for a in x['accounts']),
+                 x['rsshub_url'], x['interval'], x['mode'])
+        threads.append(('x', poll_x, x['interval'], len(x['accounts']) * x['timeout'] + 300))
+    if cfg['discord']:
+        d = cfg['discord']
+        log.info('Discord: %d Benutzer, %d Kanäle, Intervall %ds, Modus %s, Live-Mitschnitt %s',
+                 len(d['users']), len(d['channels']), d['interval'], d['mode'],
+                 f"nach {d['live_dir']}" if d['live'] else 'aus')
+        if d['live'] and not os.path.ismount(d['live_dir']):
+            log.warning('%s ist kein gemountetes Verzeichnis: Mitschnitt geht beim Neuerstellen verloren', d['live_dir'])
+        if d['active_duration'] and d['active_interval'] < d['interval']:
+            log.info('Discord: nach Treffer %d min lang alle %d min', d['active_duration'] // 60,
+                     d['active_interval'] // 60)
+        threads.append(('discord', poll_discord, discord_interval, len(d['channels']) * d['timeout'] + 300))
+    if cfg['archive']:
+        a = cfg['archive']
+        log.info('Discord-Archiv: %d Kanäle, alle %dh, Format %s, Medien %s, nach %s',
+                 len(a['channels']), a['interval'] // 3600, a['format'][0], 'an' if a['media'] else 'aus', a['dir'])
+        if not os.path.ismount(a['dir']):
+            log.warning('%s ist kein gemountetes Verzeichnis: Archiv geht beim Neuerstellen des Containers verloren', a['dir'])
+        threads.append(('archive', poll_archive, a['interval'], len(a['channels']) * a['timeout'] + 300))
+    if cfg['gbatemp']:
+        g = cfg['gbatemp']
+        log.info('GBAtemp: %d Threads, Intervall %ds, Google-Drive-Ordner konfiguriert',
+                 len(g['urls']), g['interval'])
+        threads.append(('gbatemp', poll_gbatemp, g['interval'], len(g['urls']) * g['timeout'] + 900))
+    if cfg['test_on_start']:
+        for name, *_ in [t for t in threads if t[0] in ('x', 'discord')]:
+            try:
+                test_alert(cfg, name)
+            except PushoverError as err:
+                log.error('Testalarm %s fehlgeschlagen (%s)', name, err)
+    if not cfg['x_enabled']:
+        log.info('X deaktiviert (X_ENABLED=false)')
+    if not cfg['discord_enabled']:
+        log.info('Discord deaktiviert (DISCORD_ENABLED=false)')
+    if not threads:
+        # Alles abgeschaltet: Container bleibt gesund im Leerlauf statt in einer Neustartschleife
+        log.warning('Keine aktive Quelle, postalarm wartet im Leerlauf')
+        while not STOP.is_set():
+            write_heartbeat(data, 'idle', time.time() + 3600)
+            STOP.wait(600)
+        log.info('Beendet')
+        lock.close()
+        return 0
+    running = [threading.Thread(target=worker, args=(cfg, *t), name=t[0], daemon=True) for t in threads]
+    for t in running:
+        t.start()
+    while not STOP.is_set() and all(t.is_alive() for t in running):
+        STOP.wait(1)
+    STOP.set()
+    for t in running:
+        t.join(timeout=30)
+    log.info('Beendet')
+    lock.close()
+    return 1 if CRASHED.is_set() or any(t.is_alive() for t in running) else 0
+
+
+def cli(argv):
+    if argv[1:2] == ['--healthcheck']:
+        return healthcheck()
+    try:
+        if argv[1:2] == ['--self-test']:
+            return self_test()
+        if argv[1:2] == ['--test-alert']:
+            logging.basicConfig(level='INFO', format='%(asctime)s %(levelname)s %(message)s', stream=sys.stdout)
+            cfg = load_config()
+            source = (argv[2:3] or [''])[0]
+            if source not in ('x', 'discord') or not cfg[source]:
+                raise ConfigError('Aufruf: --test-alert x|discord (Quelle muss konfiguriert sein)')
+            test_alert(cfg, source)
+            return 0
+        return main()
+    except ConfigError as exc:
+        logging.error('Konfigurationsfehler: %s', exc)
+    except PushoverError as exc:
+        logging.error('Pushover-Fehler: %s', exc)
+    except Exception as exc:
+        logging.error('Start fehlgeschlagen (%s): Konfiguration und Datenverzeichnis prüfen', type(exc).__name__)
+    return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(cli(sys.argv))
+, slug)
+    if match and match.group(1).lower() in IMAGE_EXTENSIONS:
+        return True
+    names = [name for name in attachment.get('metadata', []) if re.search(r'\.[a-zA-Z0-9]{2,8}
+    g = cfg['gbatemp']
+    ok = True
+    folder_ok = True
+    try:
+        g['drive_folder_id'] = gdrive_folder(db, cfg)
+        tracker.ok('Google Drive GBAtemp')
+    except Exception as exc:
+        message = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+        tracker.failed('Google Drive GBAtemp', message)
+        log.error('GBAtemp Google-Drive-Ordner nicht verfügbar: %s', message)
+        folder_ok = ok = False
+    for url in g['urls']:
+        if STOP.is_set():
+            break
+        key = f'GBAtemp {url}'
+        try:
+            # Already starts at page 1 on every poll and follows all subsequent pages.
+            thread = fetch_gbatemp_thread(g, url)
+            changes, file_id = gbatemp_save_observations(db, cfg, thread)
+            if folder_ok:
+                gbatemp_sync_drive(db, cfg, thread, file_id)
+            tracker.ok(key)
+            if changes:
+                log.info('GBAtemp %s: %d neue/geänderte Beiträge erfasst', thread['title'], len(changes))
+        except Exception as exc:
+            ok = False
+            message = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+            fails = tracker.failed(key, message)
+            log.warning('%s fehlgeschlagen (%d in Folge): %s', key, fails, message)
+    return ok
+
+
+# ================================================================ Health / Selbsttest
+
+def write_heartbeat(data, name, deadline):
+    tmp = data / f'heartbeat-{name}.tmp'
+    tmp.write_text(str(int(deadline)))
+    tmp.replace(data / f'heartbeat-{name}')
+
+
+def healthcheck():
+    data = Path(env('DATA_DIR', 'STATE_DIR', default='/data'))
+    beats = sorted(b for b in data.glob('heartbeat-*') if not b.name.endswith('.tmp'))
+    if not beats:
+        print('kein Heartbeat')
+        return 1
+    for beat in beats:
+        try:
+            deadline = int(beat.read_text())
+        except (OSError, ValueError):
+            print(f'{beat.name} unlesbar')
+            return 1
+        if time.time() > deadline:
+            print(f'{beat.name} überfällig')
+            return 1
+    return 0
+
+
+def self_test():
+    """Prüft das fertige Image: CA-Zertifikate, SQLite, Schreibrechte, DCE-Start."""
+    data = Path(env('DATA_DIR', 'STATE_DIR', default='/data'))
+    paths = ssl.get_default_verify_paths()
+    has_ca = ssl.create_default_context().cert_store_stats().get('x509_ca') or \
+        (paths.capath and any(Path(paths.capath).glob('*.0')))
+    if not has_ca:
+        raise ConfigError('Selbsttest: keine CA-Zertifikate gefunden')
+    with tempfile.TemporaryDirectory(dir=data) as tmp:
+        database(Path(tmp) / 'test.sqlite3').close()
+        errors = Path(tmp) / 'stderr.log'
+        try:
+            code = run_dce(['--help'], 60, errors)
+        except OSError as err:
+            raise ConfigError(f'Selbsttest: DiscordChatExporter nicht ausführbar ({err})') from None
+        if code != 0:
+            tail = ' | '.join(errors.read_text(errors='replace').strip().splitlines()[-3:])[:500]
+            raise ConfigError(f'Selbsttest: DiscordChatExporter startet nicht (exit={code}): {tail}')
+    print(f'ok: python {sys.version.split()[0]}, {ssl.OPENSSL_VERSION}, sqlite {sqlite3.sqlite_version}, '
+          f'uid={os.getuid()} gid={os.getgid()}')
+    return 0
+
+
+def test_alert(cfg, source):
+    """Testalarm über den echten Alarmweg der Quelle (Emergency mit kurzer Laufzeit)."""
+    payload = {'source': source, 'title': f'[TEST] postalarm {source}',
+               'message': 'Testalarm. Wenn du das liest, funktioniert die Alarmkette.',
+               'url': 'https://pushover.net', 'url_title': 'Pushover'}
+    mode = source_mode(cfg, source)
+    for i, fields in enumerate(alert_messages({**cfg, 'emergency_expire': 120}, mode, payload)):
+        if i and mode == 'burst':
+            time.sleep(cfg['burst_delay'])
+        push(cfg, fields)
+    log.info('Testalarm %s gesendet (Modus %s)', source, mode)
+
+
+# ================================================================ Hauptschleife
+
+def worker(cfg, name, poll, interval, budget):
+    db = database(cfg['data'] / 'postalarm.sqlite3')
+    tracker = FailureTracker(cfg)
+    failures, last_prune = 0, 0.0
+    write_heartbeat(cfg['data'], name, time.time() + budget)
+    try:
+        while not STOP.is_set():
+            with STATUS_LOCK:
+                STATUS[name] = ['Abruf läuft', int(time.time())]
+            failed = not poll(db, cfg, tracker)
+            with STATUS_LOCK:
+                STATUS[name] = ['Abruffehler' if failed else 'Abruf erfolgreich', int(time.time())]
+            try:
+                failed |= not deliver(db, cfg)
+            except Exception as exc:
+                failed = True
+                log.error('Zustellung fehlgeschlagen (%s); Warteschlange bleibt erhalten', type(exc).__name__)
+            if name == 'discord' and time.time() - last_prune > 86400:
+                prune(db, cfg['retention_days'])
+                last_prune = time.time()
+            failures = min(failures + 1, 4) if failed else 0
+            # Erfolg: normales Intervall. Fehler: Backoff, höchstens 15 min (auch beim Archiv).
+            base = interval(db, cfg) if callable(interval) else interval
+            wait = min(min(base, 300) * 2 ** failures, 900) if failures else base
+            write_heartbeat(cfg['data'], name, time.time() + wait + budget)
+            STOP.wait(wait)
+    except Exception as exc:
+        log.error('%s-Thread abgestürzt (%s); Container wird beendet', name, type(exc).__name__)
+        CRASHED.set()
+        STOP.set()
+        raise
+    finally:
+        db.close()
+
+
+def main():
+    logging.basicConfig(level=env('LOG_LEVEL', default='INFO').upper(),
+                        format='%(asctime)s %(levelname)s %(message)s', stream=sys.stdout)
+    cfg = load_config()
+    data = cfg['data']
+    data.mkdir(parents=True, exist_ok=True)
+    if os.getuid() == 0:
+        log.warning('Läuft als root; PUID/PGID im Container setzen')
+    lock = (data / 'postalarm.lock').open('w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise ConfigError(f'{data} wird bereits von einer anderen Instanz verwendet') from None
+    for stale in data.glob('heartbeat-*'):
+        stale.unlink()
+    db = database(data / 'postalarm.sqlite3')
+    if cfg['discord']:
+        initial = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=cfg['discord']['lookback'])).isoformat()
+        with db:
+            for channel in cfg['discord']['channels']:
+                db.execute('INSERT OR IGNORE INTO cursors VALUES (?,?)', (channel, initial))
+    db.close()
+    start_webui(cfg)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: STOP.set())
+
+    threads = []
+    if cfg['x']:
+        x = cfg['x']
+        log.info('X: %s via %s, Intervall %ds, Modus %s', ', '.join('@' + a for a in x['accounts']),
+                 x['rsshub_url'], x['interval'], x['mode'])
+        threads.append(('x', poll_x, x['interval'], len(x['accounts']) * x['timeout'] + 300))
+    if cfg['discord']:
+        d = cfg['discord']
+        log.info('Discord: %d Benutzer, %d Kanäle, Intervall %ds, Modus %s, Live-Mitschnitt %s',
+                 len(d['users']), len(d['channels']), d['interval'], d['mode'],
+                 f"nach {d['live_dir']}" if d['live'] else 'aus')
+        if d['live'] and not os.path.ismount(d['live_dir']):
+            log.warning('%s ist kein gemountetes Verzeichnis: Mitschnitt geht beim Neuerstellen verloren', d['live_dir'])
+        if d['active_duration'] and d['active_interval'] < d['interval']:
+            log.info('Discord: nach Treffer %d min lang alle %d min', d['active_duration'] // 60,
+                     d['active_interval'] // 60)
+        threads.append(('discord', poll_discord, discord_interval, len(d['channels']) * d['timeout'] + 300))
+    if cfg['archive']:
+        a = cfg['archive']
+        log.info('Discord-Archiv: %d Kanäle, alle %dh, Format %s, Medien %s, nach %s',
+                 len(a['channels']), a['interval'] // 3600, a['format'][0], 'an' if a['media'] else 'aus', a['dir'])
+        if not os.path.ismount(a['dir']):
+            log.warning('%s ist kein gemountetes Verzeichnis: Archiv geht beim Neuerstellen des Containers verloren', a['dir'])
+        threads.append(('archive', poll_archive, a['interval'], len(a['channels']) * a['timeout'] + 300))
+    if cfg['gbatemp']:
+        g = cfg['gbatemp']
+        log.info('GBAtemp: %d Threads, Intervall %ds, Google-Drive-Ordner konfiguriert',
+                 len(g['urls']), g['interval'])
+        threads.append(('gbatemp', poll_gbatemp, g['interval'], len(g['urls']) * g['timeout'] + 300))
+    if cfg['test_on_start']:
+        for name, *_ in [t for t in threads if t[0] in ('x', 'discord')]:
+            try:
+                test_alert(cfg, name)
+            except PushoverError as err:
+                log.error('Testalarm %s fehlgeschlagen (%s)', name, err)
+    if not cfg['x_enabled']:
+        log.info('X deaktiviert (X_ENABLED=false)')
+    if not cfg['discord_enabled']:
+        log.info('Discord deaktiviert (DISCORD_ENABLED=false)')
+    if not threads:
+        # Alles abgeschaltet: Container bleibt gesund im Leerlauf statt in einer Neustartschleife
+        log.warning('Keine aktive Quelle, postalarm wartet im Leerlauf')
+        while not STOP.is_set():
+            write_heartbeat(data, 'idle', time.time() + 3600)
+            STOP.wait(600)
+        log.info('Beendet')
+        lock.close()
+        return 0
+    running = [threading.Thread(target=worker, args=(cfg, *t), name=t[0], daemon=True) for t in threads]
+    for t in running:
+        t.start()
+    while not STOP.is_set() and all(t.is_alive() for t in running):
+        STOP.wait(1)
+    STOP.set()
+    for t in running:
+        t.join(timeout=30)
+    log.info('Beendet')
+    lock.close()
+    return 1 if CRASHED.is_set() or any(t.is_alive() for t in running) else 0
+
+
+def cli(argv):
+    if argv[1:2] == ['--healthcheck']:
+        return healthcheck()
+    try:
+        if argv[1:2] == ['--self-test']:
+            return self_test()
+        if argv[1:2] == ['--test-alert']:
+            logging.basicConfig(level='INFO', format='%(asctime)s %(levelname)s %(message)s', stream=sys.stdout)
+            cfg = load_config()
+            source = (argv[2:3] or [''])[0]
+            if source not in ('x', 'discord') or not cfg[source]:
+                raise ConfigError('Aufruf: --test-alert x|discord (Quelle muss konfiguriert sein)')
+            test_alert(cfg, source)
+            return 0
+        return main()
+    except ConfigError as exc:
+        logging.error('Konfigurationsfehler: %s', exc)
+    except PushoverError as exc:
+        logging.error('Pushover-Fehler: %s', exc)
+    except Exception as exc:
+        logging.error('Start fehlgeschlagen (%s): Konfiguration und Datenverzeichnis prüfen', type(exc).__name__)
+    return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(cli(sys.argv))
+, name)]
+    return bool(names) and all(name.rsplit('.', 1)[-1].lower() in IMAGE_EXTENSIONS for name in names)
+
+
+def attachment_key(thread_url, attachment):
+    identity = [thread_url, attachment['url'], sorted(set(attachment.get('metadata', [])))]
+    return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+
+
+def gbatemp_queue_attachments(db, cfg, thread):
+    """Seed existing attachments silently, then persist new/changed ones independently of Push."""
+    g = cfg['gbatemp']
+    if not g.get('download_attachments', True):
+        return
+    url = thread['url']
+    baseline_key = 'gbatemp:attachment-baseline:' + hashlib.sha256(url.encode()).hexdigest()
+    baseline = kv_get(db, baseline_key, False)
+    with db:
+        for post in thread['posts']:
+            for attachment in post.get('attachments', []):
+                if not attachment_url_allowed(attachment['url']) or attachment_is_image(attachment):
+                    continue
+                aid = attachment_key(url, attachment)
+                status = 'pending' if baseline or g.get('attachment_backfill', False) else 'baseline'
+                db.execute('INSERT OR IGNORE INTO gbatemp_attachments (id, thread_url, post_id, payload, status) VALUES (?,?,?,?,?)',
+                           (aid, url, post['id'], json.dumps(attachment, ensure_ascii=False), status))
+        db.execute('INSERT OR REPLACE INTO kv VALUES (?,?)', (baseline_key, json.dumps(True)))
+        if g.get('attachment_backfill', False):
+            db.execute("UPDATE gbatemp_attachments SET status='pending' WHERE thread_url=? AND status='baseline'", (url,))
+
+
+def attachment_filename(headers, attachment):
+    name = headers.get_filename()
+    if not name:
+        for value in attachment.get('metadata', []):
+            if re.fullmatch(r'[^/\\\r\n]{1,240}\.[A-Za-z0-9]{1,12}', value):
+                name = value
+                break
+    if not name:
+        slug = urllib.parse.unquote(urllib.parse.urlsplit(attachment['url']).path.rstrip('/').split('/')[-1])
+        name = re.sub(r'-([a-zA-Z0-9]+)\.\d+
+    g = cfg['gbatemp']
+    ok = True
+    folder_ok = True
+    try:
+        g['drive_folder_id'] = gdrive_folder(db, cfg)
+        tracker.ok('Google Drive GBAtemp')
+    except Exception as exc:
+        message = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+        tracker.failed('Google Drive GBAtemp', message)
+        log.error('GBAtemp Google-Drive-Ordner nicht verfügbar: %s', message)
+        folder_ok = ok = False
+    for url in g['urls']:
+        if STOP.is_set():
+            break
+        key = f'GBAtemp {url}'
+        try:
+            # Already starts at page 1 on every poll and follows all subsequent pages.
+            thread = fetch_gbatemp_thread(g, url)
+            changes, file_id = gbatemp_save_observations(db, cfg, thread)
+            if folder_ok:
+                gbatemp_sync_drive(db, cfg, thread, file_id)
+            tracker.ok(key)
+            if changes:
+                log.info('GBAtemp %s: %d neue/geänderte Beiträge erfasst', thread['title'], len(changes))
+        except Exception as exc:
+            ok = False
+            message = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+            fails = tracker.failed(key, message)
+            log.warning('%s fehlgeschlagen (%d in Folge): %s', key, fails, message)
+    return ok
+
+
+# ================================================================ Health / Selbsttest
+
+def write_heartbeat(data, name, deadline):
+    tmp = data / f'heartbeat-{name}.tmp'
+    tmp.write_text(str(int(deadline)))
+    tmp.replace(data / f'heartbeat-{name}')
+
+
+def healthcheck():
+    data = Path(env('DATA_DIR', 'STATE_DIR', default='/data'))
+    beats = sorted(b for b in data.glob('heartbeat-*') if not b.name.endswith('.tmp'))
+    if not beats:
+        print('kein Heartbeat')
+        return 1
+    for beat in beats:
+        try:
+            deadline = int(beat.read_text())
+        except (OSError, ValueError):
+            print(f'{beat.name} unlesbar')
+            return 1
+        if time.time() > deadline:
+            print(f'{beat.name} überfällig')
+            return 1
+    return 0
+
+
+def self_test():
+    """Prüft das fertige Image: CA-Zertifikate, SQLite, Schreibrechte, DCE-Start."""
+    data = Path(env('DATA_DIR', 'STATE_DIR', default='/data'))
+    paths = ssl.get_default_verify_paths()
+    has_ca = ssl.create_default_context().cert_store_stats().get('x509_ca') or \
+        (paths.capath and any(Path(paths.capath).glob('*.0')))
+    if not has_ca:
+        raise ConfigError('Selbsttest: keine CA-Zertifikate gefunden')
+    with tempfile.TemporaryDirectory(dir=data) as tmp:
+        database(Path(tmp) / 'test.sqlite3').close()
+        errors = Path(tmp) / 'stderr.log'
+        try:
+            code = run_dce(['--help'], 60, errors)
+        except OSError as err:
+            raise ConfigError(f'Selbsttest: DiscordChatExporter nicht ausführbar ({err})') from None
+        if code != 0:
+            tail = ' | '.join(errors.read_text(errors='replace').strip().splitlines()[-3:])[:500]
+            raise ConfigError(f'Selbsttest: DiscordChatExporter startet nicht (exit={code}): {tail}')
+    print(f'ok: python {sys.version.split()[0]}, {ssl.OPENSSL_VERSION}, sqlite {sqlite3.sqlite_version}, '
+          f'uid={os.getuid()} gid={os.getgid()}')
+    return 0
+
+
+def test_alert(cfg, source):
+    """Testalarm über den echten Alarmweg der Quelle (Emergency mit kurzer Laufzeit)."""
+    payload = {'source': source, 'title': f'[TEST] postalarm {source}',
+               'message': 'Testalarm. Wenn du das liest, funktioniert die Alarmkette.',
+               'url': 'https://pushover.net', 'url_title': 'Pushover'}
+    mode = source_mode(cfg, source)
+    for i, fields in enumerate(alert_messages({**cfg, 'emergency_expire': 120}, mode, payload)):
+        if i and mode == 'burst':
+            time.sleep(cfg['burst_delay'])
+        push(cfg, fields)
+    log.info('Testalarm %s gesendet (Modus %s)', source, mode)
+
+
+# ================================================================ Hauptschleife
+
+def worker(cfg, name, poll, interval, budget):
+    db = database(cfg['data'] / 'postalarm.sqlite3')
+    tracker = FailureTracker(cfg)
+    failures, last_prune = 0, 0.0
+    write_heartbeat(cfg['data'], name, time.time() + budget)
+    try:
+        while not STOP.is_set():
+            with STATUS_LOCK:
+                STATUS[name] = ['Abruf läuft', int(time.time())]
+            failed = not poll(db, cfg, tracker)
+            with STATUS_LOCK:
+                STATUS[name] = ['Abruffehler' if failed else 'Abruf erfolgreich', int(time.time())]
+            try:
+                failed |= not deliver(db, cfg)
+            except Exception as exc:
+                failed = True
+                log.error('Zustellung fehlgeschlagen (%s); Warteschlange bleibt erhalten', type(exc).__name__)
+            if name == 'discord' and time.time() - last_prune > 86400:
+                prune(db, cfg['retention_days'])
+                last_prune = time.time()
+            failures = min(failures + 1, 4) if failed else 0
+            # Erfolg: normales Intervall. Fehler: Backoff, höchstens 15 min (auch beim Archiv).
+            base = interval(db, cfg) if callable(interval) else interval
+            wait = min(min(base, 300) * 2 ** failures, 900) if failures else base
+            write_heartbeat(cfg['data'], name, time.time() + wait + budget)
+            STOP.wait(wait)
+    except Exception as exc:
+        log.error('%s-Thread abgestürzt (%s); Container wird beendet', name, type(exc).__name__)
+        CRASHED.set()
+        STOP.set()
+        raise
+    finally:
+        db.close()
+
+
+def main():
+    logging.basicConfig(level=env('LOG_LEVEL', default='INFO').upper(),
+                        format='%(asctime)s %(levelname)s %(message)s', stream=sys.stdout)
+    cfg = load_config()
+    data = cfg['data']
+    data.mkdir(parents=True, exist_ok=True)
+    if os.getuid() == 0:
+        log.warning('Läuft als root; PUID/PGID im Container setzen')
+    lock = (data / 'postalarm.lock').open('w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise ConfigError(f'{data} wird bereits von einer anderen Instanz verwendet') from None
+    for stale in data.glob('heartbeat-*'):
+        stale.unlink()
+    db = database(data / 'postalarm.sqlite3')
+    if cfg['discord']:
+        initial = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=cfg['discord']['lookback'])).isoformat()
+        with db:
+            for channel in cfg['discord']['channels']:
+                db.execute('INSERT OR IGNORE INTO cursors VALUES (?,?)', (channel, initial))
+    db.close()
+    start_webui(cfg)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: STOP.set())
+
+    threads = []
+    if cfg['x']:
+        x = cfg['x']
+        log.info('X: %s via %s, Intervall %ds, Modus %s', ', '.join('@' + a for a in x['accounts']),
+                 x['rsshub_url'], x['interval'], x['mode'])
+        threads.append(('x', poll_x, x['interval'], len(x['accounts']) * x['timeout'] + 300))
+    if cfg['discord']:
+        d = cfg['discord']
+        log.info('Discord: %d Benutzer, %d Kanäle, Intervall %ds, Modus %s, Live-Mitschnitt %s',
+                 len(d['users']), len(d['channels']), d['interval'], d['mode'],
+                 f"nach {d['live_dir']}" if d['live'] else 'aus')
+        if d['live'] and not os.path.ismount(d['live_dir']):
+            log.warning('%s ist kein gemountetes Verzeichnis: Mitschnitt geht beim Neuerstellen verloren', d['live_dir'])
+        if d['active_duration'] and d['active_interval'] < d['interval']:
+            log.info('Discord: nach Treffer %d min lang alle %d min', d['active_duration'] // 60,
+                     d['active_interval'] // 60)
+        threads.append(('discord', poll_discord, discord_interval, len(d['channels']) * d['timeout'] + 300))
+    if cfg['archive']:
+        a = cfg['archive']
+        log.info('Discord-Archiv: %d Kanäle, alle %dh, Format %s, Medien %s, nach %s',
+                 len(a['channels']), a['interval'] // 3600, a['format'][0], 'an' if a['media'] else 'aus', a['dir'])
+        if not os.path.ismount(a['dir']):
+            log.warning('%s ist kein gemountetes Verzeichnis: Archiv geht beim Neuerstellen des Containers verloren', a['dir'])
+        threads.append(('archive', poll_archive, a['interval'], len(a['channels']) * a['timeout'] + 300))
+    if cfg['gbatemp']:
+        g = cfg['gbatemp']
+        log.info('GBAtemp: %d Threads, Intervall %ds, Google-Drive-Ordner konfiguriert',
+                 len(g['urls']), g['interval'])
+        threads.append(('gbatemp', poll_gbatemp, g['interval'], len(g['urls']) * g['timeout'] + 300))
+    if cfg['test_on_start']:
+        for name, *_ in [t for t in threads if t[0] in ('x', 'discord')]:
+            try:
+                test_alert(cfg, name)
+            except PushoverError as err:
+                log.error('Testalarm %s fehlgeschlagen (%s)', name, err)
+    if not cfg['x_enabled']:
+        log.info('X deaktiviert (X_ENABLED=false)')
+    if not cfg['discord_enabled']:
+        log.info('Discord deaktiviert (DISCORD_ENABLED=false)')
+    if not threads:
+        # Alles abgeschaltet: Container bleibt gesund im Leerlauf statt in einer Neustartschleife
+        log.warning('Keine aktive Quelle, postalarm wartet im Leerlauf')
+        while not STOP.is_set():
+            write_heartbeat(data, 'idle', time.time() + 3600)
+            STOP.wait(600)
+        log.info('Beendet')
+        lock.close()
+        return 0
+    running = [threading.Thread(target=worker, args=(cfg, *t), name=t[0], daemon=True) for t in threads]
+    for t in running:
+        t.start()
+    while not STOP.is_set() and all(t.is_alive() for t in running):
+        STOP.wait(1)
+    STOP.set()
+    for t in running:
+        t.join(timeout=30)
+    log.info('Beendet')
+    lock.close()
+    return 1 if CRASHED.is_set() or any(t.is_alive() for t in running) else 0
+
+
+def cli(argv):
+    if argv[1:2] == ['--healthcheck']:
+        return healthcheck()
+    try:
+        if argv[1:2] == ['--self-test']:
+            return self_test()
+        if argv[1:2] == ['--test-alert']:
+            logging.basicConfig(level='INFO', format='%(asctime)s %(levelname)s %(message)s', stream=sys.stdout)
+            cfg = load_config()
+            source = (argv[2:3] or [''])[0]
+            if source not in ('x', 'discord') or not cfg[source]:
+                raise ConfigError('Aufruf: --test-alert x|discord (Quelle muss konfiguriert sein)')
+            test_alert(cfg, source)
+            return 0
+        return main()
+    except ConfigError as exc:
+        logging.error('Konfigurationsfehler: %s', exc)
+    except PushoverError as exc:
+        logging.error('Pushover-Fehler: %s', exc)
+    except Exception as exc:
+        logging.error('Start fehlgeschlagen (%s): Konfiguration und Datenverzeichnis prüfen', type(exc).__name__)
+    return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(cli(sys.argv))
+, r'.\1', slug)
+    # No path components or control characters; preserve the extension.
+    name = re.split(r'[/\\]', name)[-1]
+    name = re.sub(r'[\x00-\x1f\x7f<>:"|?*]', '_', name).strip(' .')
+    if not name:
+        name = 'attachment.bin'
+    if len(name) > 160:
+        stem, suffix = os.path.splitext(name)
+        name = stem[:140] + suffix[:20]
+    return name
+
+
+def attachment_image_bytes(data):
+    return (data.startswith((b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff', b'GIF87a', b'GIF89a',
+                             b'BM', b'II*\x00', b'MM\x00*', b'\x00\x00\x01\x00'))
+            or (data.startswith(b'RIFF') and data[8:12] == b'WEBP')
+            or (data[4:8] == b'ftyp' and data[8:12] in (b'avif', b'heic', b'heix', b'mif1'))
+            or b'<svg' in data[:512].lower())
+
+
+def download_gbatemp_attachment(cfg, attachment, target):
+    """Download only native public attachment links; never follow arbitrary external links."""
+    if not attachment_url_allowed(attachment['url']) or attachment_is_image(attachment):
+        raise AttachmentSkip('Bild oder nicht öffentlicher GBAtemp-Anhang')
+    request = urllib.request.Request(attachment['url'], headers={
+        'User-Agent': 'Mozilla/5.0 (compatible; postalarm/1.0; +https://github.com/cosmicflow2512/postalarm)',
+        'Accept': '*/*', 'Accept-Encoding': 'identity'})
+    opener = urllib.request.build_opener(AttachmentRedirect())
+    limit = cfg['gbatemp']['attachment_max_bytes']
+    deadline = time.monotonic() + 180
+    sha = hashlib.sha256()
+    md5 = hashlib.md5(usedforsecurity=False)
+    size = 0
+    with opener.open(request, timeout=30) as response:
+        if not attachment_url_allowed(response.geturl()):
+            raise AttachmentSkip('Ungültige Download-Adresse')
+        mime = response.headers.get_content_type().lower()
+        name = attachment_filename(response.headers, attachment)
+        if mime.startswith('image/') or name.rsplit('.', 1)[-1].lower() in IMAGE_EXTENSIONS:
+            raise AttachmentSkip('Bilddatei')
+        if mime in ('text/html', 'application/xhtml+xml') and response.headers.get_content_disposition() != 'attachment':
+            raise RuntimeError('GBAtemp lieferte eine Webseite statt einer Datei')
+        length = response.headers.get('Content-Length')
+        if length and length.isdigit() and int(length) > limit:
+            raise AttachmentSkip('Datei überschreitet das Größenlimit')
+        while True:
+            if STOP.is_set() or time.monotonic() > deadline:
+                raise RuntimeError('Anhang-Download abgebrochen oder Timeout')
+            chunk = response.read(256 * 1024)
+            if not chunk:
+                break
+            if size == 0:
+                if attachment_image_bytes(chunk):
+                    raise AttachmentSkip('Bilddatei')
+                if (b'<html' in chunk[:512].lower() or b'<!doctype html' in chunk[:512].lower()) and response.headers.get_content_disposition() != 'attachment':
+                    raise RuntimeError('GBAtemp lieferte eine HTML-Seite statt einer Datei')
+            size += len(chunk)
+            if size > limit:
+                raise AttachmentSkip('Datei überschreitet das Größenlimit')
+            sha.update(chunk)
+            md5.update(chunk)
+            target.write(chunk)
+        if length and length.isdigit() and int(length) != size:
+            raise RuntimeError('Anhang unvollständig heruntergeladen')
+    if not size:
+        raise AttachmentSkip('Leere Datei')
+    target.seek(0)
+    return name, size, sha.hexdigest(), md5.hexdigest()
+
+
+def attachment_drive_request(cfg, url, method='GET', data=None, headers=None, allow=()):
+    """No redirects or credential leakage; return status, headers and bounded JSON body."""
+    if urllib.parse.urlsplit(url).scheme != 'https' or urllib.parse.urlsplit(url).hostname != 'www.googleapis.com':
+        raise RuntimeError('Ungültiger Google-Drive-Endpunkt')
+    for attempt in range(2):
+        auth = {'Authorization': 'Bearer ' + gdrive_access_token(cfg), 'User-Agent': 'postalarm'}
+        auth.update(headers or {})
+        req = urllib.request.Request(url, data=data, method=method, headers=auth)
+        try:
+            with urllib.request.build_opener(DriveNoRedirect()).open(req, timeout=45) as response:
+                return response.status, response.headers, response.read(1024 * 1024)
+        except urllib.error.HTTPError as err:
+            with err:
+                if err.code in allow:
+                    return err.code, err.headers, err.read(1024 * 1024)
+                if err.code == 401 and attempt == 0:
+                    cfg['gbatemp']['drive_token'] = None
+                    cfg['gbatemp']['drive_token_expiry'] = 0
+                    continue
+                raise RuntimeError(f'Google Drive HTTP {err.code} (Anhang)') from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise RuntimeError('Google-Drive-Anhang-Upload fehlgeschlagen') from None
+    raise RuntimeError('Google-Drive-Anmeldung fehlgeschlagen')
+
+
+def attachment_drive_id(cfg):
+    _, _, body = attachment_drive_request(cfg, 'https://www.googleapis.com/drive/v3/files/generateIds?count=1&space=drive')
+    ids = json.loads(body).get('ids', [])
+    if not ids:
+        raise RuntimeError('Google Drive lieferte keine Datei-ID')
+    return ids[0]
+
+
+def attachment_drive_get(cfg, file_id):
+    url = 'https://www.googleapis.com/drive/v3/files/' + urllib.parse.quote(file_id, safe='')
+    status, _, body = attachment_drive_request(cfg, url + '?fields=id,trashed,size,md5Checksum,mimeType&supportsAllDrives=true', allow=(404,))
+    return None if status == 404 else json.loads(body)
+
+
+def attachment_drive_folder(db, cfg, thread_url):
+    key = 'gbatemp:attachment-folder:' + hashlib.sha256(thread_url.encode()).hexdigest()
+    folder_id = kv_get(db, key)
+    if not folder_id:
+        folder_id = attachment_drive_id(cfg)
+        kv_set(db, key, folder_id)
+    existing = attachment_drive_get(cfg, folder_id)
+    if not existing:
+        thread_id = thread_url.rstrip('/').rsplit('.', 1)[-1]
+        metadata = {'id': folder_id, 'name': 'Anhänge – Thread ' + thread_id,
+                    'mimeType': 'application/vnd.google-apps.folder',
+                    'parents': [cfg['gbatemp']['drive_folder_id']]}
+        attachment_drive_request(cfg, 'https://www.googleapis.com/drive/v3/files?supportsAllDrives=true',
+                                 'POST', json.dumps(metadata).encode(),
+                                 {'Content-Type': 'application/json; charset=utf-8'}, allow=(409,))
+        existing = attachment_drive_get(cfg, folder_id)
+    if not existing or existing.get('trashed') or existing.get('mimeType') != 'application/vnd.google-apps.folder':
+        raise RuntimeError('GBAtemp-Anhang-Ordner nicht verfügbar')
+    return folder_id
+
+
+def upload_gbatemp_attachment(cfg, file_id, folder_id, filename, stream, size, md5, sha):
+    """Use a preallocated Drive ID and resumable upload; retry cannot create a duplicate."""
+    existing = attachment_drive_get(cfg, file_id)
+    if existing:
+        if not existing.get('trashed') and existing.get('md5Checksum') == md5 and str(existing.get('size')) == str(size):
+            return
+        raise RuntimeError('Google-Drive-Datei-ID existiert mit abweichendem Inhalt')
+    metadata = {'id': file_id, 'name': filename, 'parents': [folder_id],
+                'appProperties': {'postalarm_sha256': sha}}
+    status, headers, _ = attachment_drive_request(
+        cfg, 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,md5Checksum,size',
+        'POST', json.dumps(metadata).encode(), {'Content-Type': 'application/json; charset=utf-8',
+        'X-Upload-Content-Type': 'application/octet-stream', 'X-Upload-Content-Length': str(size)}, allow=(409,))
+    if status != 409:
+        session = headers.get('Location')
+        if not session:
+            raise RuntimeError('Google Drive lieferte keine Upload-Sitzung')
+        offset = 0
+        deadline = time.monotonic() + 240
+        while offset < size:
+            if STOP.is_set() or time.monotonic() > deadline:
+                raise RuntimeError('Anhang-Upload abgebrochen oder Timeout')
+            stream.seek(offset)
+            data = stream.read(min(ATTACHMENT_CHUNK, size - offset))
+            if not data:
+                raise RuntimeError('Lokale Anhang-Datei unvollständig')
+            end = offset + len(data) - 1
+            status, response_headers, _ = attachment_drive_request(cfg, session, 'PUT', data,
+                {'Content-Type': 'application/octet-stream', 'Content-Range': f'bytes {offset}-{end}/{size}'}, allow=(308,))
+            if status in (200, 201):
+                break
+            match = re.fullmatch(r'bytes=0-(\d+)', response_headers.get('Range', ''))
+            if status != 308 or not match or not offset < int(match.group(1)) + 1 <= end + 1:
+                raise RuntimeError('Google Drive bestätigte keinen Upload-Fortschritt')
+            offset = int(match.group(1)) + 1
+    existing = attachment_drive_get(cfg, file_id)
+    if not existing or existing.get('trashed') or existing.get('md5Checksum') != md5 or str(existing.get('size')) != str(size):
+        raise RuntimeError('Google-Drive-Anhang konnte nicht verifiziert werden')
+
+
+def process_gbatemp_attachments(db, cfg):
+    """Bound work per poll. Failed transfers are retried; no file is executed or extracted."""
+    g = cfg['gbatemp']
+    if not g.get('download_attachments', True):
+        return
+    # Only active threads, and one download per poll so large files do not starve monitoring.
+    urls = g['urls']
+    if not urls:
+        return
+    placeholders = ','.join('?' for _ in urls)
+    row = db.execute(f"SELECT id, thread_url, post_id, payload, attempts, drive_id, sha256 FROM gbatemp_attachments "
+                     f"WHERE status='pending' AND retry_at<=? AND thread_url IN ({placeholders}) "
+                     "ORDER BY retry_at, rowid LIMIT 1", (int(time.time()), *urls)).fetchone()
+    if not row:
+        return
+    aid, url, post_id, payload, attempts, file_id, previous_sha = row
+    try:
+        with tempfile.TemporaryFile(dir=cfg['data']) as stream:
+            name, size, sha, md5 = download_gbatemp_attachment(cfg, json.loads(payload), stream)
+            if previous_sha and previous_sha != sha:
+                # A server-side replacement under the same URL needs a new Drive object.
+                file_id = ''
+            duplicate = db.execute("SELECT drive_id FROM gbatemp_attachments WHERE thread_url=? AND sha256=? AND status='done' LIMIT 1",
+                                   (url, sha)).fetchone()
+            if duplicate:
+                file_id = duplicate[0]
+            else:
+                folder_id = attachment_drive_folder(db, cfg, url)
+                if not file_id:
+                    file_id = attachment_drive_id(cfg)
+                with db:
+                    db.execute('UPDATE gbatemp_attachments SET drive_id=?, sha256=?, filename=? WHERE id=?',
+                               (file_id, sha, name, aid))
+                upload_gbatemp_attachment(cfg, file_id, folder_id, f'{post_id}-{name}', stream, size, md5, sha)
+            with db:
+                db.execute("UPDATE gbatemp_attachments SET status='done', drive_id=?, sha256=?, filename=? WHERE id=?",
+                           (file_id, sha, name, aid))
+            log.info('GBAtemp-Anhang #%s: %d Bytes in Drive archiviert', post_id, size)
+    except AttachmentSkip as exc:
+        with db:
+            db.execute("UPDATE gbatemp_attachments SET status='skipped' WHERE id=?", (aid,))
+        log.info('GBAtemp-Anhang #%s übersprungen: %s', post_id, exc)
+    except Exception as exc:
+        delay = min(3600, 60 * 2 ** min(attempts, 6))
+        with db:
+            db.execute('UPDATE gbatemp_attachments SET attempts=attempts+1, retry_at=? WHERE id=?',
+                       (int(time.time()) + delay, aid))
+        # Never log session URLs or remote response bodies.
+        log.warning('GBAtemp-Anhang #%s: %s, neuer Versuch frühestens in %ds',
+                    post_id, type(exc).__name__, delay)
+
 
 
 def poll_gbatemp(db, cfg, tracker):
