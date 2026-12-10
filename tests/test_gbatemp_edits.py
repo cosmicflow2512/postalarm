@@ -1,4 +1,5 @@
 import copy
+import json
 import unittest
 from unittest.mock import patch
 
@@ -60,7 +61,7 @@ class GbatempEditTests(unittest.TestCase):
         self.thread['posts'][0]['attachments'] = [
             {'url': 'https://gbatemp.net/attachments/a-zip.123/', 'metadata': ['a.zip', '100 KB']}]
         self.assertEqual(len(self.observe()[0]), 1)
-        self.assertIn('Anhänge geändert', self.queued()[0][1])
+        self.assertIn('Anhänge geändert', json.loads(self.queued()[0][1])['title'])
         self.thread['posts'][0]['attachments'][0]['metadata'][1] = '200 KB'
         self.assertEqual(len(self.observe()[0]), 1)
         self.thread['posts'][0]['attachments'][0]['url'] = 'https://gbatemp.net/attachments/a-zip.124/'
