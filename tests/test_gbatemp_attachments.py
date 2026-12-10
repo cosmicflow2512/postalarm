@@ -68,6 +68,29 @@ class AttachmentTests(unittest.TestCase):
             self.assertEqual(allocate.call_count, 1)
             self.assertEqual(upload.call_count, 2)
 
+    def test_poll_queues_and_processes_backfill(self):
+        self.cfg['gbatemp']['attachment_backfill'] = True
+        self.cfg['gbatemp']['notify'] = False
+        doc = thread(attachment())
+        doc['posts'][0].update({'text': 'Release', 'links': [], 'author': 'dev',
+                                'date': '2026-12-10', 'url': URL + '#post-10'})
+        from unittest.mock import Mock
+        tracker = Mock()
+        with patch.object(pa, 'fetch_gbatemp_thread', return_value=doc), \
+             patch.object(pa, 'gdrive_folder', return_value='root'), \
+             patch.object(pa, 'gbatemp_sync_drive'), \
+             patch.object(pa, 'download_gbatemp_attachment', return_value=('release.zip', 3, 'sha', 'md5')), \
+             patch.object(pa, 'attachment_drive_folder', return_value='folder'), \
+             patch.object(pa, 'attachment_drive_id', return_value='allocated'), \
+             patch.object(pa, 'upload_gbatemp_attachment') as upload:
+            self.assertTrue(pa.poll_gbatemp(self.db, self.cfg, tracker))
+            self.assertEqual(self.states(), [('done', 'allocated')])
+            upload.assert_called_once()
+            self.assertTrue(pa.poll_gbatemp(self.db, self.cfg, tracker))
+            self.assertEqual(self.states(), [('done', 'allocated')])
+            upload.assert_called_once()
+        tracker.failed.assert_not_called()
+
     def test_url_filter(self):
         for url in ('http://gbatemp.net/attachments/x.1/', 'https://gbatemp.net.evil.example/attachments/x.1/',
                     'https://gbatemp.net:444/attachments/x.1/', 'https://user@gbatemp.net/attachments/x.1/',
