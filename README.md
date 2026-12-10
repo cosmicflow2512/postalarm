@@ -4,7 +4,7 @@ Ein Container für Unraid, der öffentliche X-, Discord- und GBAtemp-Inhalte üb
 
 - ein bestimmter **X/Twitter-Account** postet (eingebautes [RSSHub](https://docs.rsshub.app)),
 - ein bestimmter **Discord-User** in ausgewählten Kanälen schreibt ([DiscordChatExporter](https://github.com/Tyrrrz/DiscordChatExporter)-CLI), oder
-- ein überwachter **GBAtemp-Thread** neue Beiträge erhält.
+- ein überwachter **GBAtemp-Thread** neue oder bearbeitete Beiträge bzw. geänderte Anhänge enthält.
 
 Alle Quellen sind optional. Der Alarm-Modus ist je Quelle einstellbar. Eine passwortgeschützte Weboberfläche ist verfügbar, standardmäßig aber deaktiviert und erst nach einer Portfreigabe erreichbar.
 
@@ -199,7 +199,13 @@ Bearbeitete oder gelöschte Nachrichten werden nicht nachträglich aktualisiert.
 
 ## GBAtemp-Threads in Google Drive
 
-Mit `GBATEMP_ENABLED=true` und `GBATEMP_THREAD_URLS` überwacht postalarm öffentliche GBAtemp-Threads. Der erste Abruf lädt den gesamten Thread als TXT in den automatisch angelegten Drive-Ordner **postalarm GBAtemp** und alarmiert nicht für den Altbestand. Bei neuen Beiträgen aktualisiert postalarm dieselbe TXT-Datei und reiht je Beitrag eine Pushover-Meldung ein. Die Datei enthält Autor, Zeit, Beitragstext und Links.
+Mit `GBATEMP_ENABLED=true` und `GBATEMP_THREAD_URLS` überwacht postalarm öffentliche GBAtemp-Threads. Der erste Abruf lädt den gesamten Thread als TXT in den automatisch angelegten Drive-Ordner **postalarm GBAtemp** und alarmiert nicht für den Altbestand. Bei neuen oder bearbeiteten Beiträgen aktualisiert postalarm dieselbe TXT-Datei. Die Datei enthält Autor, Zeit, Beitragstext, Links und sichtbare Anhang-Metadaten. Pushover meldet neue Beiträge sowie Bearbeitungen (der erste Beitrag wird ausdrücklich gekennzeichnet); bestehende Push-Schalter, Wortfilter und Alarmmodi gelten weiter. Die Filter berücksichtigen bei Bearbeitungen alten und neuen Text sowie Anhang-Metadaten.
+
+Die Beitrags-ID und ein SHA-256-Fingerabdruck aus Text, Links und Anhang-Metadaten dienen der Änderungserkennung. Jede beobachtete Version wird dauerhaft in `/data/postalarm.sqlite3` gespeichert; frühere Versionen werden zusätzlich als separate `-history.txt` im selben Drive-Ordner synchronisiert. Fehlgeschlagene Drive-Uploads werden auch ohne weitere neue Beiträge erneut versucht. Alarme werden unabhängig vom Drive-Upload in die persistente Warteschlange eingereiht. Identische Abrufe lösen keine neuen Alarme aus.
+
+**Upgrade:** Beim ersten erfolgreichen Abruf nach dem Update wird der aktuelle Bestand ohne Änderungsalarme als Ausgangsstand erfasst. Alte Versionen vor diesem Zeitpunkt können nicht rekonstruiert werden. Bestehende Drive-Datei-IDs, Cursor und Einstellungen bleiben erhalten. Das bestehende `/data`-Volume nicht löschen; vor dem Upgrade die Appdata sichern.
+
+Anhänge werden anhand öffentlich sichtbarer URLs und Metadaten erkannt, nicht heruntergeladen. Ersetzungen unter identischer URL mit unveränderten Metadaten sowie Änderungen, die zwischen zwei Abrufen wieder rückgängig gemacht werden, sind nicht zuverlässig erkennbar. Private Anhänge bleiben unsichtbar. Gelöschte Beiträge bleiben lokal gespeichert; die aktuelle TXT zeigt den zuletzt vollständig abgerufenen Thread.
 
 Beispiel für `GBATEMP_THREAD_URLS`:
 
@@ -207,7 +213,7 @@ Beispiel für `GBATEMP_THREAD_URLS`:
 https://gbatemp.net/threads/do-not-bump-spam.346302/,https://gbatemp.net/threads/another-thread.123456/
 ```
 
-Die Erweiterung ruft alle Seiten eines Threads ab und wartet eine Sekunde zwischen den Seiten. Das Standardintervall beträgt fünf Minuten. Eine Anmeldung wird nicht verwendet; private oder nur für eingeloggte Mitglieder sichtbare Threads funktionieren nicht.
+Die Erweiterung ruft bei jedem Durchlauf alle Seiten eines Threads ab, beginnend mit Seite 1, und wartet eine Sekunde zwischen den Seiten. Damit werden auch Änderungen an älteren Beiträgen erkannt. Das Standardintervall beträgt fünf Minuten. Eine Anmeldung wird nicht verwendet; private oder nur für eingeloggte Mitglieder sichtbare Threads funktionieren nicht.
 
 ### Einmalige Google-Drive-Freigabe
 
@@ -219,7 +225,7 @@ Die Erweiterung ruft alle Seiten eines Threads ab und wartet eine Sekunde zwisch
 
 `drive.file` beschränkt den Zugriff auf Dateien, die postalarm selbst anlegt. Die Google-Zugangsdaten gehören nur in die maskierten Unraid-Felder, nicht ins Repository oder in eine Nachricht. Bei einem OAuth-Einwilligungsbildschirm im Status **Testing** laufen Refresh-Tokens für diese Drive-Berechtigung nach sieben Tagen ab; für den Dauerbetrieb muss die OAuth-App auf **In production** gestellt werden. Google kann dabei beim eigenen Konto einen Hinweis auf die nicht verifizierte App anzeigen.
 
-Die Drive-API nutzt Multipart-Uploads bis 5 MB pro Threaddatei. Größere TXT-Dateien werden mit einem klaren Fehler protokolliert und beim nächsten Abruf erneut versucht.
+Die Drive-API nutzt Multipart-Uploads bis 5 MB pro Threaddatei. Größere TXT-Dateien (auch Verlaufsdateien) werden mit einem klaren Fehler protokolliert und beim nächsten Abruf erneut versucht; die lokale SQLite-Historie bleibt erhalten.
 
 Damit ChatGPT die hochgeladenen Dateien später durchsuchen kann, muss Google Drive zusätzlich in ChatGPT verbunden sein. Die Verbindung von postalarm zu Google Drive und die Verbindung von ChatGPT zu Google Drive sind zwei getrennte Freigaben.
 
