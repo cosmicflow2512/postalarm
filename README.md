@@ -123,6 +123,9 @@ Die Regeln betreffen neue Inhaltsmeldungen. Bereits eingereihte Meldungen, Stör
 | `GBATEMP_THREAD_URLS` | – | öffentliche GBAtemp-Thread-URLs, kommasepariert |
 | `GBATEMP_MODE` | `normal` | Pushover-Modus für neue Beiträge |
 | `GBATEMP_POLL_INTERVAL` | `300` | Abfrageintervall in Sekunden, mindestens 60 |
+| `GBATEMP_DOWNLOAD_ATTACHMENTS` | `true` | Neue öffentliche GBAtemp-Dateianhänge automatisch in Drive archivieren, ohne Bilder |
+| `GBATEMP_ATTACHMENT_BACKFILL` | `false` | Auch bereits vorhandene Anhänge nachträglich herunterladen |
+| `GBATEMP_ATTACHMENT_MAX_MB` | `100` | Größenlimit pro Datei in MiB (1–500) |
 | `GOOGLE_DRIVE_CLIENT_ID` | – | OAuth-Client-ID |
 | `GOOGLE_DRIVE_CLIENT_SECRET` | – | OAuth-Client-Secret |
 | `GOOGLE_DRIVE_REFRESH_TOKEN` | – | OAuth-Refresh-Token; vertraulich behandeln |
@@ -205,7 +208,17 @@ Die Beitrags-ID und ein SHA-256-Fingerabdruck aus Text, Links und Anhang-Metadat
 
 **Upgrade:** Beim ersten erfolgreichen Abruf nach dem Update wird der aktuelle Bestand ohne Änderungsalarme als Ausgangsstand erfasst. Alte Versionen vor diesem Zeitpunkt können nicht rekonstruiert werden. Bestehende Drive-Datei-IDs, Cursor und Einstellungen bleiben erhalten. Das bestehende `/data`-Volume nicht löschen; vor dem Upgrade die Appdata sichern.
 
-Anhänge werden anhand öffentlich sichtbarer URLs und Metadaten erkannt, nicht heruntergeladen. Ersetzungen unter identischer URL mit unveränderten Metadaten sowie Änderungen, die zwischen zwei Abrufen wieder rückgängig gemacht werden, sind nicht zuverlässig erkennbar. Private Anhänge bleiben unsichtbar. Gelöschte Beiträge bleiben lokal gespeichert; die aktuelle TXT zeigt den zuletzt vollständig abgerufenen Thread.
+### Automatische Datei-Anhänge in Google Drive
+
+Neue native GBAtemp-Dateianhänge (z. B. ZIP, 7z, RAR, PDF, TXT, NRO) werden standardmäßig heruntergeladen und in `postalarm GBAtemp/Anhänge – Thread <Thread-ID>/` gespeichert. Dateinamen beginnen mit der Beitrags-ID, damit die Zuordnung zum Thread-Archiv möglich bleibt. Die Archivierung ist unabhängig von Pushover-Schaltern und Wortfiltern.
+
+- Fotos und andere Bilddateien werden anhand von Dateinamen, MIME-Typ und bekannten Dateisignaturen übersprungen.
+- Beim ersten Abruf werden vorhandene Anhänge lediglich registriert. Mit `GBATEMP_ATTACHMENT_BACKFILL=true` können sie nachträglich in die Warteschlange aufgenommen werden.
+- Pro Abruf wird höchstens eine Datei aus der persistenten Warteschlange verarbeitet. Fehlgeschlagene Übertragungen werden mit Backoff erneut versucht; die Datei wird gegebenenfalls erneut vom Forum geladen.
+- Downloads sind auf 100 MiB pro Datei begrenzt (konfigurierbar), werden temporär unter `/data` gespeichert und nach dem Versuch gelöscht. Zu große Dateien werden übersprungen. Nur berechtigte, öffentlich verfügbare Dateien archivieren.
+- Resumable Uploads in 4-MiB-Blöcken, eine vorab reservierte Drive-Datei-ID und ein abschließender Größen-/MD5-Abgleich vermeiden unvollständige oder doppelte Uploads. Innerhalb desselben Threads werden identische Dateiinhalte zusätzlich per SHA-256 dedupliziert.
+- Nur native öffentliche HTTPS-Anhang-URLs auf GBAtemp werden geladen, keine externen Download-Links, keine Anmeldung, keine Weiterleitungen zu Fremdservern, kein Entpacken oder Ausführen. Private Anhänge oder Downloads, die eine Anmeldung erfordern, können nicht archiviert werden.
+- Ersetzungen unter identischer URL mit unveränderten Metadaten sowie Änderungen, die zwischen zwei Abrufen wieder rückgängig gemacht werden, sind nicht zuverlässig erkennbar. Erfasst werden neue Links bzw. sichtbare Metadatenänderungen. Gelöschte Beiträge bleiben lokal gespeichert; die aktuelle TXT zeigt den zuletzt vollständig abgerufenen Thread.
 
 Beispiel für `GBATEMP_THREAD_URLS`:
 
