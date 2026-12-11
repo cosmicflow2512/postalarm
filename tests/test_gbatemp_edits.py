@@ -79,6 +79,50 @@ class GbatempEditTests(unittest.TestCase):
         self.assertEqual(parser.posts[0]['attachments'], [
             {'url': 'https://gbatemp.net/attachments/a-zip.123/', 'metadata': ['100 KB', 'a.zip']}])
 
+    def test_nested_article_followed_by_release_attachments(self):
+        def parse(filename, aid):
+            parser = pa.GbatempParser()
+            parser.feed(
+                '<article class="message--post" id="post-10" data-author="dev">'
+                '<article class="message-body js-selectToQuote">'
+                '<div class="bbWrapper">Release</div></article>'
+                '<section class="message-attachments"><h4>Attachments</h4>'
+                '<ul class="attachmentList"><li class="file">'
+                f'<a href="/attachments/release-zip.{aid}/" title="{filename}">'
+                '<span class="file-name">' + filename + '</span></a>'
+                '<div class="file-meta">511.9 KB · Views: 42</div>'
+                '</li></ul></section></article>'
+                '<article class="message--post" id="post-11" data-author="other">'
+                '<article class="message-body"><div class="bbWrapper">Reply</div>'
+                '</article></article>')
+            parser.close()
+            return parser.posts
+
+        old = parse('AIO_1.0.1.zip', 123)
+        self.assertEqual([p['id'] for p in old], ['10', '11'])
+        self.assertEqual(old[0]['text'], 'Release')
+        self.assertEqual(old[1]['attachments'], [])
+        self.assertEqual(old[0]['attachments'], [
+            {'url': 'https://gbatemp.net/attachments/release-zip.123/',
+             'metadata': ['AIO_1.0.1.zip']}])
+        self.thread['posts'] = old
+        for p in old:
+            p['url'] = URL + '#post-' + p['id']
+        self.cfg['gbatemp']['attachment_backfill'] = True
+        self.observe()
+        pa.gbatemp_queue_attachments(self.db, self.cfg, self.thread)
+        new = parse('AIO_1.0.2.zip', 124)
+        for p in new:
+            p['url'] = URL + '#post-' + p['id']
+        self.thread['posts'] = new
+        self.assertEqual(len(self.observe()[0]), 1)
+        pa.gbatemp_queue_attachments(self.db, self.cfg, self.thread)
+        self.assertEqual(self.db.execute(
+            "SELECT post_id, status FROM gbatemp_attachments ORDER BY rowid"
+        ).fetchall(), [('10', 'pending'), ('10', 'pending')])
+        self.assertIn('AIO_1.0.1.zip', pa.render_gbatemp_history(self.db, self.thread))
+        self.assertIn('AIO_1.0.2.zip', pa.render_gbatemp_history(self.db, self.thread))
+
     def test_drive_retry_and_history(self):
         _, file_id = self.observe()
         with patch.object(pa, 'gdrive_upload', side_effect=RuntimeError('offline')):
