@@ -1328,6 +1328,7 @@ class GbatempParser(HTMLParser):
         self.canonical = ''
         self.posts = []
         self.post = None
+        self.article_depth = 0
         self.body_depth = 0
         self.author_depth = 0
         self.title_depth = 0
@@ -1351,7 +1352,10 @@ class GbatempParser(HTMLParser):
             self.title_depth = 1
         elif self.title_depth:
             self.title_depth += 1
-        if tag == 'article' and 'message--post' in classes:
+        if tag == 'article' and 'message--post' in classes and self.post is None:
+            self.article_depth = 1
+            self.body_depth = 0
+            self.author_depth = 0
             self.post = {'id': '', 'author': attrs.get('data-author') or '', 'date': '',
                          'text_parts': [], 'links': [], 'attachments': []}
             self.attachment = None
@@ -1359,6 +1363,8 @@ class GbatempParser(HTMLParser):
             match = re.search(r'post-(\d+)', raw_id)
             if match:
                 self.post['id'] = match.group(1)
+        elif tag == 'article' and self.post is not None:
+            self.article_depth += 1
         if not self.post:
             return
         # XenForo's attachment list can be outside the bbWrapper.
@@ -1413,7 +1419,11 @@ class GbatempParser(HTMLParser):
                 self.body_depth -= 1
         elif self.author_depth:
             self.author_depth -= 1
-        if tag == 'article' and self.body_depth == 0:
+        if tag == 'article':
+            self.article_depth -= 1
+        # A XenForo message-body is itself an article. Its closing tag is not
+        # the end of the enclosing post: message-attachments follows it.
+        if tag == 'article' and self.article_depth == 0:
             raw = ''.join(self.post.pop('text_parts'))
             self.post['text'] = re.sub(r'\n[ \t]+', '\n', re.sub(r'\n{3,}', '\n\n', raw)).strip()
             self.post['links'] = list(dict.fromkeys(self.post['links']))
@@ -1429,6 +1439,8 @@ class GbatempParser(HTMLParser):
             if self.post['text'] or self.post['id']:
                 self.posts.append(self.post)
             self.post = None
+            self.body_depth = 0
+            self.author_depth = 0
 
     def handle_data(self, data):
         if self.title_tag_depth:
