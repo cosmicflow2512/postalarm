@@ -121,7 +121,7 @@ class GbatempEditTests(unittest.TestCase):
             "SELECT post_id, status FROM gbatemp_attachments ORDER BY rowid"
         ).fetchall(), [('10', 'pending'), ('10', 'pending')])
         self.assertIn('AIO_1.0.1.zip', pa.render_gbatemp_history(self.db, self.thread))
-        self.assertIn('AIO_1.0.2.zip', pa.render_gbatemp_history(self.db, self.thread))
+        self.assertIn('AIO_1.0.2.zip', pa.render_gbatemp_thread(self.thread))
 
     def test_drive_retry_and_history(self):
         _, file_id = self.observe()
